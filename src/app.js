@@ -8,7 +8,15 @@ import helmet from 'helmet';
 const app = express();
 
 app.use(cors());
-app.use(express.json());
+// Keep the exact request bytes: Ably signs the raw webhook body, so the
+// HMAC can only be verified against the unparsed buffer.
+app.use(
+  express.json({
+    verify: (req, _res, buf) => {
+      req.rawBody = buf;
+    },
+  })
+);
 app.use(helmet());
 
 // Routes

@@ -1,95 +1,253 @@
 import crypto from 'crypto';
 import { sql } from '../db/db.js';
-import { realtime } from '../config/ably.js'; // Ensure your Ably REST client is imported
+import {
+  normalizeSessionCode,
+  isValidSessionCode,
+  normalizeDeviceId,
+  isValidDeviceId,
+  isSessionActive,
+  hasValidHost,
+  isHost,
+  sanitizeLogField,
+  verifyAblySignature,
+  generateSessionToken,
+  hashSessionToken,
+  verifySessionToken,
+  readSessionToken,
+  extractPresenceEvents,
+} from '../utils/sessionAuthz.js';
+import {
+  purgeSession,
+  publishSessionEnded,
+} from '../services/sessionLifecycle.js';
+import { resolveSessionIdentity } from '../services/sessionIdentity.js';
 
-// ✅ Ensure "export" is present here
+/** Columns safe to expose to a session member — never credentials. */
+const findSession = async (code) => {
+  const rows = await sql`
+    SELECT id, code, host_id, host_token_hash, duration_minutes, expires_at,
+           created_at, is_active
+    FROM sessions
+    WHERE code = ${code}
+    LIMIT 1
+  `;
+  return rows[0] ?? null;
+};
+
+/**
+ * Session credentials never leave the server: the host id could be used to
+ * impersonate the host in `endSession`, and the token hash is a credential.
+ */
+const toPublicSession = (session) => {
+  const safe = { ...session };
+  delete safe.host_id;
+  delete safe.host_token_hash;
+  return safe;
+};
+
 export const createSession = async (req, res) => {
-  const duration = req.body?.duration || 60;
-  const { deviceId } = req.body;  // add this
+  const requestedDuration = req.body?.duration ?? 60;
+  const duration = Number(requestedDuration);
+  const deviceId = normalizeDeviceId(req.body?.deviceId);
+
+  if (!Number.isInteger(duration) || duration < 1 || duration > 1440) {
+    return res.status(400).json({
+      error: 'Invalid duration: expected whole minutes between 1 and 1440',
+    });
+  }
+
+  // The host identity is the session's only end credential, so a session
+  // must never be created without one.
+  if (!isValidDeviceId(deviceId)) {
+    return res.status(400).json({ error: 'Valid deviceId required' });
+  }
+
   const code = crypto.randomBytes(3).toString('hex').toUpperCase();
 
+  // The host credential is returned exactly once, to the creating device.
+  // Only its hash is stored, so a database leak cannot be replayed.
+  const token = generateSessionToken();
+
   try {
-     const result = await sql`
-    INSERT INTO sessions (code, duration_minutes, expires_at, host_id)
-    VALUES (${code}, ${duration}, NOW() + (${duration} * INTERVAL '1 minute'), ${deviceId ?? null})
-    RETURNING code, expires_at
-  `;
-    res.status(201).json({ sessionCode: result[0].code, expiresAt: result[0].expires_at });
+    const result = await sql`
+      INSERT INTO sessions (
+        code, duration_minutes, expires_at, host_id, host_token_hash
+      )
+      VALUES (
+        ${code},
+        ${duration},
+        NOW() + (${duration} * INTERVAL '1 minute'),
+        ${deviceId},
+        ${hashSessionToken(token)}
+      )
+      RETURNING code, expires_at
+    `;
+    res.status(201).json({
+      sessionCode: result[0].code,
+      expiresAt: result[0].expires_at,
+      token,
+    });
   } catch (err) {
-    res.status(500).json({ error: 'Internal Server Error', details: err.message });
+    res
+      .status(500)
+      .json({ error: 'Internal Server Error', details: err.message });
   }
 };
-// ✅ Add this export too for the "Join" feature later
+
 export const joinSession = async (req, res, next) => {
-  const { code, deviceId } = req.body;
+  const sessionCode = normalizeSessionCode(req.body?.code);
+  const deviceId = normalizeDeviceId(req.body?.deviceId);
+  const token = readSessionToken(req);
+
+  if (!isValidSessionCode(sessionCode)) {
+    return res
+      .status(400)
+      .json({ success: false, message: 'Invalid session code' });
+  }
+  if (!isValidDeviceId(deviceId)) {
+    return res
+      .status(400)
+      .json({ success: false, message: 'Valid deviceId required' });
+  }
+
   try {
-    // 1. Verify session exists
     const session = await sql`
-      SELECT * FROM sessions 
-      WHERE code = ${code.toUpperCase()} 
-      AND is_active = TRUE 
+      SELECT id, code, host_id, is_active, expires_at FROM sessions
+      WHERE code = ${sessionCode}
+      AND is_active = TRUE
       AND expires_at > NOW()
+      LIMIT 1
     `;
 
     if (session.length === 0) {
-      return res.status(404).json({ success: false, message: "Invalid session" });
+      return res
+        .status(404)
+        .json({ success: false, message: 'Invalid session' });
     }
 
-    // 2. Insert into participants so the session has membership data.
+    // Joining with the host's device id would otherwise create a participant
+    // row for the host and let a guest obtain an Ably token for that
+    // `clientId` — enough to fake a host "leave" and purge the session.
+    if (isHost(session[0], deviceId)) {
+      return res.status(403).json({
+        success: false,
+        message: 'This device owns the session and cannot join as a guest',
+      });
+    }
+
+    // Membership row + this device's own credential. A device that is
+    // already a member must prove it holds the existing credential before
+    // it can rotate it: otherwise any member could rejoin under another
+    // member's device id and take their session over.
+    const existing = await sql`
+      SELECT token_hash FROM participants
+      WHERE session_code = ${sessionCode} AND device_id = ${deviceId}
+      LIMIT 1
+    `;
+
+    if (existing[0] && !verifySessionToken(token, existing[0].token_hash)) {
+      // `token_hash` is NULL only for rows written before credentials
+      // existed; those are migrated on first rejoin. A hashed row always
+      // requires proof, so no member can take another member's identity.
+      if (existing[0].token_hash) {
+        return res.status(403).json({
+          success: false,
+          message: 'This device has already joined this session',
+        });
+      }
+    }
+
+    const newToken = generateSessionToken();
     await sql`
-      INSERT INTO participants (session_code, device_id, joined_at)
-      VALUES (${code.toUpperCase()}, ${deviceId}, NOW())
-      ON CONFLICT (session_code, device_id) DO NOTHING
+      INSERT INTO participants (session_code, device_id, joined_at, token_hash)
+      VALUES (${sessionCode}, ${deviceId}, NOW(), ${hashSessionToken(newToken)})
+      ON CONFLICT (session_code, device_id)
+      DO UPDATE SET token_hash = EXCLUDED.token_hash
     `;
 
     res.status(200).json({
       success: true,
-      session: { code: session[0].code, id: session[0].id }
+      session: { code: session[0].code, id: session[0].id },
+      token: newToken,
     });
   } catch (err) {
     next(err);
   }
 };
 
-// Add this to your sessionController.js
-
 export const endSession = async (req, res) => {
-  const { code } = req.body;
-  if (!code) return res.status(400).json({ error: "Session code required" });
+  const sessionCode = normalizeSessionCode(req.body?.code);
+  const deviceId = normalizeDeviceId(req.body?.deviceId);
+  const token = readSessionToken(req);
+
+  if (!isValidSessionCode(sessionCode)) {
+    return res.status(400).json({ error: 'Valid session code required' });
+  }
+  if (!token) {
+    return res.status(401).json({ error: 'Session credential required' });
+  }
 
   try {
-    const sessionCode = code.toUpperCase();
-    console.log(`🔒 Privacy Purge: Ending session ${sessionCode}`);
+    const session = await findSession(sessionCode);
+    if (!session) {
+      return res.status(404).json({ error: 'Session not found' });
+    }
 
-    // 1. Delete all location breadcrumbs
-    await sql`DELETE FROM location_history WHERE session_code = ${sessionCode}`;
-    
-    // 2. Delete participant links
-    await sql`DELETE FROM participants WHERE session_code = ${sessionCode}`;
-    
-    // 3. Mark session as inactive
-    await sql`UPDATE sessions SET is_active = FALSE WHERE code = ${sessionCode}`;
+    // Fail closed: a session whose host was never recorded cannot prove
+    // ownership, so nobody is allowed to terminate it. Holding the host
+    // token — not merely knowing the host's device id — is the credential.
+    if (!hasValidHost(session)) {
+      return res
+        .status(403)
+        .json({ error: 'Session owner cannot be verified' });
+    }
+    if (
+      !session.host_token_hash ||
+      !verifySessionToken(token, session.host_token_hash)
+    ) {
+      return res
+        .status(403)
+        .json({ error: 'Only the session host can end this session' });
+    }
+    if (isValidDeviceId(deviceId) && deviceId !== session.host_id) {
+      return res
+        .status(403)
+        .json({ error: 'Session credential does not match this device' });
+    }
 
-    // 🟢 NEW: Broadcast termination to Ably channel so the Guest app closes instantly
-    const channel = realtime.channels.get(`session_${sessionCode}`);
-    await channel.publish('session_state', { state: 'ended', reason: 'manual_termination' });
+    if (!isSessionActive(session)) {
+      // Idempotent: already ended or expired, nothing left to purge.
+      return res
+        .status(200)
+        .json({ success: true, message: 'Session already ended' });
+    }
 
-    res.status(200).json({ success: true, message: "All session data purged and clients notified." });
+    await purgeSession(sessionCode);
+    const notified = await publishSessionEnded(
+      `session_${sessionCode}`,
+      'manual_termination',
+    );
+
+    res.status(200).json({
+      success: true,
+      message: 'All session data purged.',
+      notified,
+    });
   } catch (err) {
-    console.error("❌ Purge Error:", err.message);
-    res.status(500).json({ error: "Internal Server Error during purge" });
+    console.error('Purge Error:', err.message);
+    res.status(500).json({ error: 'Internal Server Error during purge' });
   }
 };
 
-
-// src/controllers/sessionController.js
-
-// Add this at the bottom of your file
 export const logAuditError = async (req, res) => {
-  const { event, session, message, device, timestamp } = req.body;
+  // Unauthenticated by design (this is the client's crash reporter), so
+  // every field is sanitised to prevent log forging / log flooding.
+  const event = sanitizeLogField(req.body?.event, 64);
+  const session = sanitizeLogField(req.body?.session, 16);
+  const message = sanitizeLogField(req.body?.message, 500);
+  const device = sanitizeLogField(req.body?.device, 100);
+  const timestamp = sanitizeLogField(req.body?.timestamp, 40);
 
-  // This log will appear in your Render "Logs" dashboard.
-  // We use console.error or console.warn to make it stand out from regular logs.
   console.warn(`
     [REMOTE_AUDIT] ----------------------------
     EVENT:     ${event}
@@ -100,97 +258,123 @@ export const logAuditError = async (req, res) => {
     -------------------------------------------
   `);
 
-  // Optionally: You could also save these to a 'logs' table in Neon DB 
-  // if you want to analyze them later. For now, console is enough.
-
   res.status(200).json({ success: true });
 };
 
 export const getSessionDetails = async (req, res) => {
-  const { code } = req.params;
+  const sessionCode = normalizeSessionCode(req.params?.code);
+  // The credential travels in a header when possible so it never lands in a
+  // URL that proxies may log.
+  const token = readSessionToken(req);
+  const deviceId = normalizeDeviceId(
+    req.query?.deviceId ?? req.get('x-device-id'),
+  );
+
+  if (!isValidSessionCode(sessionCode)) {
+    return res.status(400).json({ error: 'Valid session code required' });
+  }
 
   try {
-    // 1. Get Session Info
-    const session = await sql`
-      SELECT * FROM sessions WHERE code = ${code.toUpperCase()}
-    `;
-
-    if (session.length === 0) {
-      return res.status(404).json({ error: "Session not found" });
+    const session = await findSession(sessionCode);
+    if (!session) {
+      return res.status(404).json({ error: 'Session not found' });
     }
 
-    // 2. Get the Path History (The breadcrumbs)
+    // Authorization before anything else: no path, no session rows, no
+    // hints about whether the room exists.
+    const identity = await resolveSessionIdentity({
+      session,
+      sessionCode,
+      token,
+      deviceId,
+    });
+    if (!identity.ok) {
+      return res.status(identity.status).json({ error: identity.error });
+    }
+
+    if (!isSessionActive(session)) {
+      return res.status(410).json({ error: 'Session is no longer active' });
+    }
+
+    // Scoped to the caller: a guest only ever sees their own breadcrumbs.
     const path = await sql`
-      SELECT latitude, longitude, recorded_at 
-      FROM location_history 
-      WHERE session_code = ${code.toUpperCase()} 
+      SELECT latitude, longitude, recorded_at
+      FROM location_history
+      WHERE session_code = ${sessionCode}
+        AND device_id = ${identity.deviceId}
       ORDER BY recorded_at ASC
     `;
 
     res.json({
-      session: session[0],
-      path: path // This returns an array of coordinates to draw the line
+      session: toPublicSession(session),
+      path,
     });
   } catch (err) {
     console.error(err);
-    res.status(500).json({ error: "Failed to fetch history" });
+    res.status(500).json({ error: 'Failed to fetch history' });
   }
 };
 
-// src/controllers/sessionController.js
-
-// Append this function to the very bottom of C:\Users\parve\Documents\Projects\session-based-tracking-app-backend\src\controllers\sessionController.js
-
-// Add this back into sessionController.js so your location history tracking works!
-// 🟢 Paste this back into sessionController.js to fix the missing named export!
 export const handleAblyPresenceWebhook = async (req, res) => {
-  const items = req.body.items || [];
+  // Anyone can POST to this endpoint, and a forged "host left" event would
+  // wipe a live session. Only accept requests signed by Ably.
+  const verification = verifyAblySignature({
+    rawBody: req.rawBody,
+    signature: req.get('X-Ably-Signature'),
+    keyName: req.get('X-Ably-Key'),
+    keys: [process.env.ABLY_WEBHOOK_KEY, process.env.ABLY_API_KEY],
+  });
+
+  if (!verification.ok) {
+    console.warn(
+      `[presence-webhook] rejected unauthenticated request (${verification.reason})`,
+    );
+    return res
+      .status(401)
+      .json({ success: false, error: 'Invalid webhook signature' });
+  }
+
+  const events = extractPresenceEvents(req.body);
 
   try {
-    for (const item of items) {
-      const channelName = item.channel; 
-      const action = item.action;       
-      const clientId = item.clientId;   
+    for (const event of events) {
+      const channelName = event.channel;
+      const match = /^session_([A-Za-z0-9]{6})$/.exec(channelName);
+      if (!match) continue;
 
-      if (!channelName || !channelName.includes('session_')) continue;
-      
-      const sessionCode = channelName.replace('session_', '').toUpperCase();
+      const sessionCode = match[1].toUpperCase();
+      if (!isValidSessionCode(sessionCode)) continue;
 
-      if (action === 'absent' || action === 'leave') {
-        console.log(`📡 Presence alert: Client ${clientId} left ${channelName} via ${action}`);
+      // Only a disconnect removes presence. `present`/`enter`/`update` are
+      // noise here.
+      if (event.action !== 'absent' && event.action !== 'leave') continue;
 
-        const sessionCheck = await sql`
-          SELECT * FROM sessions 
-          WHERE code = ${sessionCode} AND is_active = TRUE
-        `;
+      const clientId = normalizeDeviceId(event.clientId);
+      if (!isValidDeviceId(clientId)) continue;
 
-        if (sessionCheck.length === 0) continue;
+      const session = await findSession(sessionCode);
+      if (!session || !isSessionActive(session)) continue;
 
-        const isHost = sessionCheck[0].host_id === clientId; 
-
-        if (isHost) {
-          console.log(`🚨 Host Crash Detected for session ${sessionCode}! Initiating automated teardown.`);
-
-          await sql`DELETE FROM location_history WHERE session_code = ${sessionCode}`;
-          await sql`DELETE FROM participants WHERE session_code = ${sessionCode}`;
-          await sql`UPDATE sessions SET is_active = FALSE WHERE code = ${sessionCode}`;
-
-          const channel = realtime.channels.get(channelName);
-          await channel.publish('session_state', { state: 'ended', reason: 'host_disconnected' });
-        } else {
-          console.log(`ℹ️ Guest ${clientId} disconnected. Keeping session alive for host.`);
-          
-          await sql`
-            UPDATE participants 
-            SET status = 'offline', last_seen_at = NOW() 
-            WHERE session_code = ${sessionCode} AND device_id = ${clientId}
-          `;
-        }
+      if (isHost(session, clientId)) {
+        console.log(
+          `Host crash detected for session ${sessionCode}; purging atomically.`,
+        );
+        await purgeSession(sessionCode);
+        await publishSessionEnded(channelName, 'host_disconnected');
+      } else {
+        // No participant status is tracked; a guest leaving never ends the
+        // session. (The previous `status`/`last_seen_at` update targeted
+        // columns the schema does not have and always failed.)
+        console.log(
+          `Guest ${clientId} disconnected from ${sessionCode}; session stays live.`,
+        );
       }
     }
+
     res.status(200).json({ success: true });
   } catch (err) {
-    console.error("❌ Presence Webhook Failure:", err.message);
-    res.status(200).json({ success: false, error: err.message }); 
+    // 5xx makes Ably retry, which matters now that the purge is atomic.
+    console.error('Presence Webhook Failure:', err.message);
+    res.status(500).json({ success: false, error: 'Webhook processing failed' });
   }
 };

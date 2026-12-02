@@ -14,14 +14,6 @@ export const initDb = async () => {
     // Enable UUID generation
     await sql`CREATE EXTENSION IF NOT EXISTS "pgcrypto";`;
 
-await sql`
-  DROP TABLE IF EXISTS users CASCADE;
-`;
-
-await sql`
-  DROP TABLE IF EXISTS otp_verifications;
-`;
-
     // =========================
     // 1. Sessions Table
     // =========================
@@ -82,6 +74,22 @@ await sql`
     last_seen TIMESTAMPTZ DEFAULT NOW()
   );
 `;
+
+    // =========================
+    // 5. Non-destructive migrations
+    // =========================
+    // `CREATE TABLE IF NOT EXISTS` never alters a table that already exists,
+    // so new nullable columns are added explicitly. Nothing is dropped or
+    // recreated, and existing rows are preserved.
+    await sql`
+      ALTER TABLE sessions
+      ADD COLUMN IF NOT EXISTS host_token_hash TEXT;
+    `;
+
+    await sql`
+      ALTER TABLE participants
+      ADD COLUMN IF NOT EXISTS token_hash TEXT;
+    `;
 
     console.log("🐘 Database ready");
   } catch (err) {

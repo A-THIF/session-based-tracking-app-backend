@@ -5,6 +5,7 @@ import { initDb, sql } from './src/db/db.js';
 import userRoutes from './src/routes/userRoutes.js';
 import authRoutes from './src/routes/authRoutes.js';
 import sessionRoutes from './src/routes/sessionRoutes.js';
+import { purgeSessions } from './src/services/sessionLifecycle.js';
 
 const PORT = process.env.PORT || 3000;
 
@@ -43,9 +44,9 @@ setInterval(async () => {
     }
 
     const codes = expired.map(s => s.code);
-    await sql`DELETE FROM location_history WHERE session_code = ANY(${codes})`;
-    await sql`DELETE FROM participants WHERE session_code = ANY(${codes})`;
-    await sql`UPDATE sessions SET is_active = FALSE WHERE code = ANY(${codes})`;
+
+    // Atomic: an expired session is purged completely or not at all.
+    await purgeSessions(codes);
 
     console.log(`🗑️ Purged ${codes.length} expired sessions`);
   } catch (err) {
