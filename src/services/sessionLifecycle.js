@@ -36,13 +36,38 @@ export const purgeSessions = async (codes) => {
  * back a purge. A failed publish is logged and reported, not thrown, so
  * callers still return the (already durable) success.
  */
-export const publishSessionEnded = async (channelName, reason) => {
+/**
+ * Single owner of REST broadcasts to a session channel. A failed publish is
+ * logged and reported, never thrown: database state is already committed.
+ */
+export const publishChannelEvent = async (channelName, name, data) => {
   try {
     const channel = realtime.channels.get(channelName);
-    await channel.publish('session_state', { state: 'ended', reason });
+    await channel.publish(name, data);
     return true;
   } catch (err) {
-    console.error(`Ably end-broadcast failed for ${channelName}:`, err.message);
+    console.error(
+      `Ably broadcast '${name}' failed for ${channelName}:`,
+      err.message,
+    );
     return false;
   }
 };
+
+export const publishSessionEnded = (channelName, reason) =>
+  publishChannelEvent(channelName, 'session_state', {
+    state: 'ended',
+    reason,
+  });
+
+export const publishSessionStarted = (sessionCode) =>
+  publishChannelEvent(`session_${sessionCode}`, 'session_state', {
+    state: 'started',
+  });
+
+export const publishParticipantStatus = (sessionCode, payload) =>
+  publishChannelEvent(
+    `session_${sessionCode}`,
+    'participant_status',
+    payload,
+  );

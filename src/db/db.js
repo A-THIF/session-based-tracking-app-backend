@@ -25,7 +25,8 @@ export const initDb = async () => {
     duration_minutes INTEGER DEFAULT 60,
     expires_at TIMESTAMPTZ NOT NULL,
     created_at TIMESTAMPTZ DEFAULT NOW(),
-    is_active BOOLEAN DEFAULT TRUE
+    is_active BOOLEAN DEFAULT TRUE,
+    started_at TIMESTAMPTZ
   );
 `;
 
@@ -37,7 +38,9 @@ export const initDb = async () => {
         id SERIAL PRIMARY KEY,
         session_code VARCHAR(6) REFERENCES sessions(code) ON DELETE CASCADE,
         device_id VARCHAR(100),
-        joined_at TIMESTAMPTZ DEFAULT NOW()
+        joined_at TIMESTAMPTZ DEFAULT NOW(),
+        name VARCHAR(100),
+        status VARCHAR(20) NOT NULL DEFAULT 'pending'
       );
     `;
 
@@ -89,6 +92,23 @@ await sql`
     await sql`
       ALTER TABLE participants
       ADD COLUMN IF NOT EXISTS token_hash TEXT;
+    `;
+
+    await sql`
+      ALTER TABLE sessions
+      ADD COLUMN IF NOT EXISTS started_at TIMESTAMPTZ;
+    `;
+
+    await sql`
+      ALTER TABLE participants
+      ADD COLUMN IF NOT EXISTS name VARCHAR(100);
+    `;
+
+    // Host approval workflow: every participant starts pending until the host
+    // approves them (including rejoining devices).
+    await sql`
+      ALTER TABLE participants
+      ADD COLUMN IF NOT EXISTS status VARCHAR(20) NOT NULL DEFAULT 'pending';
     `;
 
     console.log("🐘 Database ready");

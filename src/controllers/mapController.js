@@ -4,15 +4,32 @@ import axios from 'axios';
 const GEOAPIFY_KEY = process.env.GEOAPIFY_API_KEY;
 
 const STYLE_BASE = 'https://maps.geoapify.com/v1/styles';
-const PREFERRED_STYLE = (process.env.GEOAPIFY_MAP_STYLE || 'dark-matter-brown').trim();
 const FALLBACK_STYLE = 'osm-bright';
+
+// Explicit style names (`?style=`) win; otherwise the `theme` query picks one
+// of the two configured styles. No module-level "last successful style": that
+// cache leaked one request's style into every later request across users and
+// themes. Resolution is remembered per requested style name only.
+const readStyleConfig = () => {
+  const dark = (process.env.GEOAPIFY_MAP_STYLE_DARK || process.env.GEOAPIFY_MAP_STYLE || 'dark-matter-brown').trim();
+  const light = (process.env.GEOAPIFY_MAP_STYLE_LIGHT || 'osm-bright').trim();
+  return { dark, light };
+};
+
+export const pickRequestedStyle = (query = {}, config = readStyleConfig()) => {
+  const explicit = String(query.style || '').replace(/[^a-z0-9-]/gi, '');
+  if (explicit) return explicit;
+  const theme = String(query.theme || '').trim().toLowerCase();
+  if (theme === 'light') return config.light;
+  return config.dark;
+};
 
 const GEOAPIFY_URL_RE = /^https:\/\/([a-z0-9.-]+\.geoapify\.com)(\/[^\s]*)$/i;
 const ALLOWED_HOST = /(^|\.)geoapify\.com$/i;
 
-// Remembers the first style Geoapify actually serves, so later requests skip
-// the failing preferred name.
-let resolvedStyle = null;
+// requestedStyle -> style name that Geoapify actually served. Keyed, so a
+// light request can never change what a dark request resolves to.
+const resolvedStyles = new Map();
 
 /** Public origin of this backend, used to build tile proxy URLs. */
 const publicBaseUrl = (req) => {
@@ -76,37 +93,38 @@ export const getMapStyle = async (req, res) => {
       .json({ success: false, message: 'Map tiles are not configured' });
   }
 
-  const requested =
-    String(req.query.style || '').replace(/[^a-z0-9-]/gi, '') ||
-    resolvedStyle ||
-    PREFERRED_STYLE;
-
-  let styleJson;
-  try {
-    styleJson = await fetchStyleJson(requested);
-    resolvedStyle = requested;
-  } catch (err) {
-    // Unknown/renamed style name — try the fallback once.
-    if (requested !== FALLBACK_STYLE) {
-      try {
-        styleJson = await fetchStyleJson(FALLBACK_STYLE);
-        resolvedStyle = FALLBACK_STYLE;
-      } catch (fallbackErr) {
-        console.error('Geoapify style fetch failed:', fallbackErr.message);
-        return res
-          .status(502)
-          .json({ success: false, message: 'Unable to load map style' });
-      }
-    } else {
-      console.error('Geoapify style fetch failed:', err.message);
-      return res
-        .status(502)
-        .json({ success: false, message: 'Unable to load map style' });
-    }
+  const requested = pickRequestedStyle(req.query);
+  const cached = resolvedStyles.get(requested);
+  // Candidate chain: the requested style, then the fallback style, deduped.
+  const candidates = [];
+  for (const name of [cached, requested, FALLBACK_STYLE]) {
+    if (name && !candidates.includes(name)) candidates.push(name);
   }
 
+  let styleJson;
+  let resolved = null;
+  let lastError = null;
+  for (const name of candidates) {
+    try {
+      styleJson = await fetchStyleJson(name);
+      resolved = name;
+      break;
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  if (!styleJson) {
+    console.error('Geoapify style fetch failed:', lastError?.message);
+    return res
+      .status(502)
+      .json({ success: false, message: 'Unable to load map style' });
+  }
+  resolvedStyles.set(requested, resolved);
+
   const base = `${publicBaseUrl(req)}/map`;
+  // Responses vary by theme/style and the asset URLs embed the request host.
   res.set('Cache-Control', 'public, max-age=300');
+  res.set('Vary', 'Accept-Encoding');
   return res.json(rewriteStyleUrls(styleJson, base));
 };
 

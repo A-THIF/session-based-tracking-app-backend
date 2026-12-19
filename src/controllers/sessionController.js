@@ -19,6 +19,8 @@ import {
 import {
   purgeSession,
   publishSessionEnded,
+  publishSessionStarted,
+  publishParticipantStatus,
 } from '../services/sessionLifecycle.js';
 import { resolveSessionIdentity } from '../services/sessionIdentity.js';
 
@@ -26,13 +28,19 @@ import { resolveSessionIdentity } from '../services/sessionIdentity.js';
 const findSession = async (code) => {
   const rows = await sql`
     SELECT id, code, host_id, host_token_hash, duration_minutes, expires_at,
-           created_at, is_active
+           created_at, is_active, started_at
     FROM sessions
     WHERE code = ${code}
     LIMIT 1
   `;
   return rows[0] ?? null;
 };
+
+/** Host-provided bearer credential, verified against the stored hash. */
+const isAuthorizedHostToken = (session, token) =>
+  hasValidHost(session) &&
+  Boolean(session.host_token_hash) &&
+  verifySessionToken(token, session.host_token_hash);
 
 /**
  * Session credentials never leave the server: the host id could be used to
@@ -97,6 +105,7 @@ export const createSession = async (req, res) => {
 export const joinSession = async (req, res, next) => {
   const sessionCode = normalizeSessionCode(req.body?.code);
   const deviceId = normalizeDeviceId(req.body?.deviceId);
+  const displayName = sanitizeLogField(req.body?.name, 100);
   const token = readSessionToken(req);
 
   if (!isValidSessionCode(sessionCode)) {
@@ -112,7 +121,7 @@ export const joinSession = async (req, res, next) => {
 
   try {
     const session = await sql`
-      SELECT id, code, host_id, is_active, expires_at FROM sessions
+      SELECT id, code, host_id, is_active, expires_at, started_at FROM sessions
       WHERE code = ${sessionCode}
       AND is_active = TRUE
       AND expires_at > NOW()
@@ -158,17 +167,40 @@ export const joinSession = async (req, res, next) => {
     }
 
     const newToken = generateSessionToken();
-    await sql`
-      INSERT INTO participants (session_code, device_id, joined_at, token_hash)
-      VALUES (${sessionCode}, ${deviceId}, NOW(), ${hashSessionToken(newToken)})
+    // Both first-time joins and rejoins start as `pending`. A returning device
+    // must be approved by the host again before it can resume tracking; any
+    // previous approval/status is deliberately reset here.
+    const upserted = await sql`
+      INSERT INTO participants (
+        session_code, device_id, joined_at, token_hash, name, status
+      )
+      VALUES (
+        ${sessionCode}, ${deviceId}, NOW(), ${hashSessionToken(newToken)},
+        ${displayName || null}, 'pending'
+      )
       ON CONFLICT (session_code, device_id)
-      DO UPDATE SET token_hash = EXCLUDED.token_hash
+      DO UPDATE SET
+        token_hash = EXCLUDED.token_hash,
+        status = 'pending',
+        name = COALESCE(EXCLUDED.name, participants.name)
+      RETURNING name, status
     `;
+
+    const participantName = upserted[0]?.name ?? displayName;
+    const notified = await publishParticipantStatus(sessionCode, {
+      deviceId,
+      name: participantName || '',
+      status: 'pending',
+      event: 'join',
+    });
 
     res.status(200).json({
       success: true,
       session: { code: session[0].code, id: session[0].id },
       token: newToken,
+      status: 'pending',
+      sessionStarted: Boolean(session[0].started_at),
+      notified,
     });
   } catch (err) {
     next(err);
@@ -305,13 +337,223 @@ export const getSessionDetails = async (req, res) => {
       ORDER BY recorded_at ASC
     `;
 
+    let participantStatus = 'host';
+    if (!identity.isHost) {
+      const statusRows = await sql`
+        SELECT status FROM participants
+        WHERE session_code = ${sessionCode} AND device_id = ${identity.deviceId}
+        LIMIT 1
+      `;
+      participantStatus = statusRows[0]?.status ?? 'none';
+    }
+
     res.json({
       session: toPublicSession(session),
       path,
+      participantStatus,
+      sessionStarted: Boolean(session.started_at),
     });
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: 'Failed to fetch history' });
+  }
+};
+
+/**
+ * Host-only: approve or deny a participant. Approving updates the row and
+ * broadcasts the new status to the guest's Ably connection; denying removes
+ * the membership so the credential can no longer authorize room access.
+ */
+export const approveParticipant = async (req, res) => {
+  const sessionCode = normalizeSessionCode(req.body?.code);
+  const targetDeviceId = normalizeDeviceId(req.body?.deviceId);
+  const approve = req.body?.approve !== false;
+  const token = readSessionToken(req);
+
+  if (!isValidSessionCode(sessionCode)) {
+    return res.status(400).json({ error: 'Valid session code required' });
+  }
+  if (!isValidDeviceId(targetDeviceId)) {
+    return res.status(400).json({ error: 'Valid participant deviceId required' });
+  }
+  if (!token) {
+    return res.status(401).json({ error: 'Session credential required' });
+  }
+
+  try {
+    const session = await findSession(sessionCode);
+    if (!session) {
+      return res.status(404).json({ error: 'Session not found' });
+    }
+    if (!isAuthorizedHostToken(session, token)) {
+      return res
+        .status(403)
+        .json({ error: 'Only the session host can approve participants' });
+    }
+    if (!isSessionActive(session)) {
+      return res.status(410).json({ error: 'Session is no longer active' });
+    }
+    if (targetDeviceId === session.host_id) {
+      return res
+        .status(400)
+        .json({ error: 'The host is not a participant request' });
+    }
+
+    if (approve) {
+      const rows = await sql`
+        UPDATE participants
+        SET status = 'approved'
+        WHERE session_code = ${sessionCode} AND device_id = ${targetDeviceId}
+        RETURNING device_id, name, status
+      `;
+      if (rows.length === 0) {
+        return res
+          .status(404)
+          .json({ error: 'Participant request not found' });
+      }
+      const notified = await publishParticipantStatus(sessionCode, {
+        deviceId: targetDeviceId,
+        name: rows[0].name ?? '',
+        status: 'approved',
+        event: 'approval',
+      });
+      return res.status(200).json({
+        success: true,
+        deviceId: targetDeviceId,
+        status: 'approved',
+        notified,
+      });
+    }
+
+    const rows = await sql`
+      DELETE FROM participants
+      WHERE session_code = ${sessionCode} AND device_id = ${targetDeviceId}
+      RETURNING device_id, name
+    `;
+    if (rows.length === 0) {
+      return res.status(404).json({ error: 'Participant request not found' });
+    }
+    const notified = await publishParticipantStatus(sessionCode, {
+      deviceId: targetDeviceId,
+      name: rows[0].name ?? '',
+      status: 'rejected',
+      event: 'rejection',
+    });
+    return res.status(200).json({
+      success: true,
+      deviceId: targetDeviceId,
+      status: 'rejected',
+      notified,
+    });
+  } catch (err) {
+    console.error('Approve participant failed:', err.message);
+    return res.status(500).json({ error: 'Failed to update participant' });
+  }
+};
+
+/**
+ * Host-only: mark the session started and broadcast it. At least one approved
+ * participant is required so a session never starts with nobody admitted.
+ */
+export const startSession = async (req, res) => {
+  const sessionCode = normalizeSessionCode(req.body?.code);
+  const token = readSessionToken(req);
+
+  if (!isValidSessionCode(sessionCode)) {
+    return res.status(400).json({ error: 'Valid session code required' });
+  }
+  if (!token) {
+    return res.status(401).json({ error: 'Session credential required' });
+  }
+
+  try {
+    const session = await findSession(sessionCode);
+    if (!session) {
+      return res.status(404).json({ error: 'Session not found' });
+    }
+    if (!isAuthorizedHostToken(session, token)) {
+      return res
+        .status(403)
+        .json({ error: 'Only the session host can start this session' });
+    }
+    if (!isSessionActive(session)) {
+      return res.status(410).json({ error: 'Session is no longer active' });
+    }
+
+    const approved = await sql`
+      SELECT COUNT(*)::int AS count FROM participants
+      WHERE session_code = ${sessionCode} AND status = 'approved'
+    `;
+    if (Number(approved[0]?.count ?? 0) < 1) {
+      return res
+        .status(409)
+        .json({ error: 'Approve at least one participant before starting' });
+    }
+
+    const updated = await sql`
+      UPDATE sessions
+      SET started_at = COALESCE(started_at, NOW())
+      WHERE code = ${sessionCode}
+      RETURNING started_at
+    `;
+    const notified = await publishSessionStarted(sessionCode);
+
+    return res.status(200).json({
+      success: true,
+      startedAt: updated[0]?.started_at ?? null,
+      notified,
+    });
+  } catch (err) {
+    console.error('Start session failed:', err.message);
+    return res.status(500).json({ error: 'Failed to start session' });
+  }
+};
+
+/** Host-only participant list with approval status. */
+export const getParticipants = async (req, res) => {
+  const sessionCode = normalizeSessionCode(req.params?.code);
+  const token = readSessionToken(req);
+
+  if (!isValidSessionCode(sessionCode)) {
+    return res.status(400).json({ error: 'Valid session code required' });
+  }
+  if (!token) {
+    return res.status(401).json({ error: 'Session credential required' });
+  }
+
+  try {
+    const session = await findSession(sessionCode);
+    if (!session) {
+      return res.status(404).json({ error: 'Session not found' });
+    }
+    if (!isAuthorizedHostToken(session, token)) {
+      return res
+        .status(403)
+        .json({ error: 'Only the session host can list participants' });
+    }
+    if (!isSessionActive(session)) {
+      return res.status(410).json({ error: 'Session is no longer active' });
+    }
+
+    const rows = await sql`
+      SELECT device_id, name, status, joined_at
+      FROM participants
+      WHERE session_code = ${sessionCode}
+      ORDER BY joined_at ASC
+    `;
+    return res.status(200).json({
+      success: true,
+      sessionStarted: Boolean(session.started_at),
+      participants: rows.map((row) => ({
+        deviceId: row.device_id,
+        name: row.name ?? '',
+        status: row.status ?? 'pending',
+        joinedAt: row.joined_at,
+      })),
+    });
+  } catch (err) {
+    console.error('List participants failed:', err.message);
+    return res.status(500).json({ error: 'Failed to list participants' });
   }
 };
 

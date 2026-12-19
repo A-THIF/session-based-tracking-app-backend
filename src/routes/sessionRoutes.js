@@ -5,6 +5,9 @@ import {
   getSessionDetails, 
   logAuditError,
   endSession,
+  approveParticipant,
+  startSession,
+  getParticipants,
   handleAblyPresenceWebhook
 } from '../controllers/sessionController.js';
 import { getRoutePath } from '../controllers/routingController.js';
@@ -16,7 +19,10 @@ router.post('/join', joinSession);
 router.get('/route/path', getRoutePath);
 router.post('/audit/log', logAuditError);
 router.post('/end', endSession);
+router.post('/approve', approveParticipant);
+router.post('/start', startSession);
 router.post('/presence-webhook', handleAblyPresenceWebhook);
+router.get('/:code/participants', getParticipants);
 router.get('/:code', getSessionDetails);  // keep /:code last — it's a wildcard
 
 export default router;
