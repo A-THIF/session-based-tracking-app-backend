@@ -30,8 +30,8 @@ const haversineMeters = (lat1, lng1, lat2, lng2) => {
 
 /**
  * Waterfall Routing Logic
- * 1. Stadia Maps
- * 2. OpenRouteService
+ * 1. Stadia Maps (auto costing)
+ * 2. OpenRouteService (foot-walking profile for walking ETA)
  * 3. Straight-line fallback (with real distance/duration, never null)
  */
 export const getRoutePath = async (req, res) => {
@@ -51,6 +51,7 @@ export const getRoutePath = async (req, res) => {
     });
   }
 
+  // Try Stadia Maps first
   try {
     const stadiaUrl = `https://api.stadiamaps.com/route/v1?api_key=${STADIA_KEY}`;
 
@@ -83,56 +84,71 @@ export const getRoutePath = async (req, res) => {
   } catch (stadiaError) {
     console.error('Stadia failed:', stadiaError.message);
     console.log('Trying ORS fallback...');
-
-    try {
-      const orsUrl =
-        'https://api.openrouteservice.org/v2/directions/driving-car';
-
-      const orsResponse = await axios.get(orsUrl, {
-        params: {
-          api_key: ORS_KEY,
-          start: `${startLng},${startLat}`,
-          end: `${endLng},${endLat}`,
-        },
-      });
-
-      const feature = orsResponse.data.features[0];
-      const summary = feature.properties.summary;
-
-      const points = feature.geometry.coordinates.map((c) => ({
-        latitude: c[1],
-        longitude: c[0],
-      }));
-
-      return res.json({
-        provider: 'ors',
-        points,
-        distanceMeters: summary.distance,
-        durationSeconds: summary.duration,
-      });
-    } catch (orsError) {
-      console.error('ORS failed:', orsError.message);
-
-      const distanceMeters = haversineMeters(
-        startLat,
-        startLng,
-        endLat,
-        endLng,
-      );
-
-      return res.json({
-        provider: 'fallback',
-        points: [
-          { latitude: startLat, longitude: startLng },
-          { latitude: endLat, longitude: endLng },
-        ],
-        // Previously null, which clients rendered as "0 m" / "0s".
-        distanceMeters,
-        durationSeconds: Math.max(
-          1,
-          Math.round(distanceMeters / WALKING_SPEED_MPS),
-        ),
-      });
-    }
   }
+
+  // Try OpenRouteService with foot-walking profile
+  try {
+    // ORS v2 API uses /ors/v2/directions/{profile} format
+    // foot-walking profile for walking routes (matching the "ETA (walking)" label)
+    const orsUrl = `https://api.openrouteservice.org/ors/v2/directions/foot-walking`;
+
+    const orsResponse = await axios.post(
+      orsUrl,
+      {
+        coordinates: [
+          [startLng, startLat],
+          [endLng, endLat],
+        ],
+        format: 'geojson',
+        units: 'm',
+      },
+      {
+        headers: {
+          Authorization: ORS_KEY,
+          'Content-Type': 'application/json',
+          Accept: 'application/json, application/geo+json',
+        },
+      },
+    );
+
+    const feature = orsResponse.data.features[0];
+    const summary = feature.properties.summary;
+
+    const points = feature.geometry.coordinates.map((c) => ({
+      latitude: c[1],
+      longitude: c[0],
+    }));
+
+    return res.json({
+      provider: 'ors',
+      points,
+      distanceMeters: summary.distance,
+      durationSeconds: summary.duration,
+    });
+  } catch (orsError) {
+    console.error('ORS failed:', orsError.message);
+    console.log('Using straight-line fallback...');
+  }
+
+  // Straight-line fallback with walking ETA
+  const distanceMeters = haversineMeters(
+    startLat,
+    startLng,
+    endLat,
+    endLng,
+  );
+
+  return res.json({
+    provider: 'fallback',
+    points: [
+      { latitude: startLat, longitude: startLng },
+      { latitude: endLat, longitude: endLng },
+    ],
+    distanceMeters,
+    durationSeconds: Math.max(
+      1,
+      Math.round(distanceMeters / WALKING_SPEED_MPS),
+    ),
+    isFallback: true,
+  });
 };

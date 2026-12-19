@@ -3,6 +3,7 @@ import cors from 'cors';
 import sessionRoutes from './routes/sessionRoutes.js';
 import authRoutes from './routes/authRoutes.js';
 import userRoutes from './routes/userRoutes.js'; // 1. Add this import
+import mapRoutes from './routes/mapRoutes.js';
 import helmet from 'helmet';
 
 const app = express();
@@ -23,6 +24,7 @@ app.use(helmet());
 app.use('/session', sessionRoutes);
 app.use('/auth', authRoutes);
 app.use('/user', userRoutes); // 2. Add this line
+app.use('/map', mapRoutes);
 
 app.get('/', (req, res) => {
   res.status(200).json({ status: "active", message: "Trace API is online 🚀" });
