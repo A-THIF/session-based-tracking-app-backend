@@ -55,8 +55,9 @@ export const resolveSessionIdentity = async ({
     return { ok: false, status: 403, error: 'Not a member of this session' };
   }
 
-  // Additional status validation for guest participants
-  if (!isHost && !isValidParticipantStatus(rows[0].status)) {
+  // Host credentials returned above, so this branch is a guest identity.
+  // Only an approved guest may use session resources.
+  if (!isValidParticipantStatus(rows[0].status)) {
     return { ok: false, status: 403, error: 'Participant access not authorized' };
   }
 

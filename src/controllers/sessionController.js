@@ -169,12 +169,14 @@ export const joinSession = async (req, res, next) => {
     const newToken = generateSessionToken();
     
     // Handle reconnections properly - preserve status if reconnecting, reset only for first-time joins
+    // Declared here: the value is read below after the if/else.
+    let upserted;
     if (existing[0]) {
       // Reconnecting participant - preserve status if allowed
       const canReconnect = existing[0].status !== 'left';
       const newStatus = canReconnect ? existing[0].status : 'pending';
       
-      const upserted = await sql`
+      upserted = await sql`
         INSERT INTO participants (
           session_code, device_id, joined_at, token_hash, name, status
         )
@@ -191,7 +193,7 @@ export const joinSession = async (req, res, next) => {
       `;
     } else {
       // First-time join
-      const upserted = await sql`
+      upserted = await sql`
         INSERT INTO participants (
           session_code, device_id, joined_at, token_hash, name, status
         )
@@ -609,7 +611,7 @@ export const leaveSession = async (req, res) => {
 
     // Verify the participant is actually a member
     const participant = await sql`
-      SELECT device_id, name, status FROM participants
+      SELECT device_id, name, status, token_hash FROM participants
       WHERE session_code = ${sessionCode} AND device_id = ${deviceId}
       LIMIT 1
     `;
