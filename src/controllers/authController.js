@@ -10,6 +10,7 @@ import {
   ablyCapabilityMapForMember,
   ablyLifecycleChannelName,
   ablyLocationChannelName,
+  buildAblyTokenResponse,
 } from '../utils/sessionAuthz.js';
 import { resolveSessionIdentity } from '../services/sessionIdentity.js';
 import { logger, setLogContext } from '../utils/logger.js';
@@ -210,12 +211,13 @@ export const generateToken = async (req, res) => {
       locationCapabilities,
     });
 
-    res.status(200).json({
-      success: true,
-      token: tokenDetails.token,
-      capabilities,
-      locationCapabilities,
-    });
+    res.status(200).json(
+      buildAblyTokenResponse({
+        tokenDetails,
+        capabilities,
+        locationCapabilities,
+      })
+    );
   } catch (err) {
     logger.error('ably.token.failed', {
       requestId: req.requestId,

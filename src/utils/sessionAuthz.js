@@ -384,3 +384,53 @@ export const verifyAblySignature = ({
 
   return { ok: true };
 };
+
+const normalizeEpochMs = (value) =>
+  typeof value === 'number' && Number.isFinite(value) && value > 0
+    ? Math.trunc(value)
+    : null;
+
+/**
+ * Serializes Ably `TokenDetails` metadata into the `/auth` JSON payload.
+ * Timestamps remain epoch milliseconds to match `ably-js`, `ably_flutter`,
+ * and `ably-android`.
+ */
+export const buildAblyTokenResponse = ({
+  tokenDetails,
+  capabilities,
+  locationCapabilities,
+}) => {
+  const payload = {
+    success: true,
+    token: tokenDetails?.token ?? null,
+    capabilities,
+    locationCapabilities,
+  };
+
+  const expires = normalizeEpochMs(tokenDetails?.expires);
+  if (expires !== null) payload.expires = expires;
+
+  const issued = normalizeEpochMs(tokenDetails?.issued);
+  if (issued !== null) payload.issued = issued;
+
+  if (
+    typeof tokenDetails?.capability === 'string' &&
+    tokenDetails.capability.length > 0
+  ) {
+    payload.capability = tokenDetails.capability;
+  } else if (
+    tokenDetails?.capability &&
+    typeof tokenDetails.capability === 'object'
+  ) {
+    payload.capability = JSON.stringify(tokenDetails.capability);
+  }
+
+  if (
+    typeof tokenDetails?.clientId === 'string' &&
+    tokenDetails.clientId.length > 0
+  ) {
+    payload.clientId = tokenDetails.clientId;
+  }
+
+  return payload;
+};
