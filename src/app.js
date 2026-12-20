@@ -5,9 +5,18 @@ import authRoutes from './routes/authRoutes.js';
 import userRoutes from './routes/userRoutes.js'; // 1. Add this import
 import mapRoutes from './routes/mapRoutes.js';
 import helmet from 'helmet';
+import { sessionRateLimiter } from './middleware/sessionRateLimit.js';
+import {
+  attachRequestId,
+  createHttpLogger,
+  createErrorLogger,
+} from './middleware/requestLogger.js';
 
 const app = express();
 
+app.set('trust proxy', 1);
+app.use(attachRequestId);
+app.use(createHttpLogger());
 app.use(cors());
 // Keep the exact request bytes: Ably signs the raw webhook body, so the
 // HMAC can only be verified against the unparsed buffer.
@@ -19,6 +28,12 @@ app.use(
   })
 );
 app.use(helmet());
+
+// Rate limiting must run BEFORE the routes it protects. Previously it was
+// mounted in server.js after app.js had already registered these routes, so
+// it never executed for /session or /auth.
+app.use('/session', sessionRateLimiter);
+app.use('/auth', sessionRateLimiter);
 
 // Routes
 app.use('/session', sessionRoutes);
@@ -36,8 +51,8 @@ app.use((req, res) => {
 });
 
 // ✅ Global Error Standard (Internet Standard)
+app.use(createErrorLogger());
 app.use((err, req, res, next) => {
-  console.error(err.stack);
   res.status(err.status || 500).json({
     success: false,
     message: err.message || "Internal Server Error",

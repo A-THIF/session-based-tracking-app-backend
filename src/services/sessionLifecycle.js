@@ -1,10 +1,13 @@
 import { sql } from '../db/db.js';
 import { realtime } from '../config/ably.js';
+import { logger } from '../utils/logger.js';
 
 /**
- * Single owner of "wipe this session's data" so every teardown path
- * (host end, host-disconnect webhook, expiry janitor) is atomic and
- * identical.
+ * Single owner of "wipe this session's data" so every explicit teardown path
+ * (host POST /session/end, expiry janitor) is atomic and identical.
+ *
+ * Temporary host disconnects never call this; they preserve the session and
+ * participant identities for recovery.
  *
  * The three statements run in one Postgres transaction: either every
  * breadcrumb and participant row is gone and the session is inactive,
@@ -46,10 +49,13 @@ export const publishChannelEvent = async (channelName, name, data) => {
     await channel.publish(name, data);
     return true;
   } catch (err) {
-    console.error(
-      `Ably broadcast '${name}' failed for ${channelName}:`,
-      err.message,
-    );
+    logger.error('ably.publish.failed', {
+      channel: channelName,
+      messageName: name,
+      state: data?.state,
+      participantStatus: data?.status,
+      error: err,
+    });
     return false;
   }
 };

@@ -14,11 +14,13 @@ import {
   handleAblyPresenceWebhook
 } from '../controllers/sessionController.js';
 import { getRoutePath } from '../controllers/routingController.js';
+import { getSessionStatus } from '../controllers/sessionStatusController.js';
 
 const router = express.Router();
 
 router.post('/create', createSession);
 router.post('/join', joinSession);
+router.get('/status', getSessionStatus);
 router.get('/route/path', getRoutePath);
 router.post('/audit/log', logAuditError);
 router.post('/end', endSession);

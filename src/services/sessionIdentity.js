@@ -25,6 +25,8 @@ export const resolveSessionIdentity = async ({
   sessionCode,
   token,
   deviceId,
+  requireApproved = true,
+  sqlClient = sql,
 }) => {
   if (typeof token !== 'string' || token.length === 0) {
     return { ok: false, status: 401, error: 'Session credential required' };
@@ -37,7 +39,7 @@ export const resolveSessionIdentity = async ({
     if (!hasValidHost(session)) {
       return { ok: false, status: 403, error: 'Session owner cannot be verified' };
     }
-    return { ok: true, deviceId: session.host_id, isHost: true };
+    return { ok: true, deviceId: session.host_id, isHost: true, status: 'host' };
   }
 
   if (!isValidDeviceId(deviceId)) {
@@ -45,7 +47,7 @@ export const resolveSessionIdentity = async ({
   }
 
   const normalized = normalizeDeviceId(deviceId);
-  const rows = await sql`
+  const rows = await sqlClient`
     SELECT token_hash, status FROM participants
     WHERE session_code = ${sessionCode} AND device_id = ${normalized}
     LIMIT 1
@@ -55,11 +57,20 @@ export const resolveSessionIdentity = async ({
     return { ok: false, status: 403, error: 'Not a member of this session' };
   }
 
-  // Host credentials returned above, so this branch is a guest identity.
-  // Only an approved guest may use session resources.
-  if (!isValidParticipantStatus(rows[0].status)) {
+  const status = rows[0].status;
+
+  // Rejected and left participants are never authorized to access session
+  // resources or obtain Ably tokens.
+  if (status === 'rejected' || status === 'left') {
     return { ok: false, status: 403, error: 'Participant access not authorized' };
   }
 
-  return { ok: true, deviceId: normalized, isHost: false, status: rows[0].status };
+  // Protected REST endpoints (routing, session details, history) default to
+  // requiring approval. Ably token issuance explicitly passes
+  // `requireApproved: false` and applies narrower per-status permissions.
+  if (requireApproved && !isValidParticipantStatus(status)) {
+    return { ok: false, status: 403, error: 'Participant access not authorized' };
+  }
+
+  return { ok: true, deviceId: normalized, isHost: false, status };
 };

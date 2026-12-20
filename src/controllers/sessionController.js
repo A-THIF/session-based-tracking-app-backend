@@ -15,6 +15,8 @@ import {
   verifySessionToken,
   readSessionToken,
   extractPresenceEvents,
+  decidePresenceAction,
+  expectedRejoinStatus,
 } from '../utils/sessionAuthz.js';
 import {
   purgeSession,
@@ -23,6 +25,7 @@ import {
   publishParticipantStatus,
 } from '../services/sessionLifecycle.js';
 import { resolveSessionIdentity } from '../services/sessionIdentity.js';
+import { logger, setLogContext } from '../utils/logger.js';
 
 /** Columns safe to expose to a session member — never credentials. */
 const findSession = async (code) => {
@@ -34,6 +37,34 @@ const findSession = async (code) => {
     LIMIT 1
   `;
   return rows[0] ?? null;
+};
+
+/**
+ * Works out which status a rejoining participant should land in.
+ *
+ * Approved stays approved, pending stays pending and a left participant
+ * starts over as pending. A disconnected participant is restored to approved
+ * only when they were approved immediately before disconnecting; otherwise
+ * they must be approved again.
+ */
+const resolveRejoinStatus = async (sessionCode, deviceId, status) => {
+  if (status === 'approved' || status === 'pending') return status;
+  let lastDisconnectPreviousStatus = null;
+  if (status === 'disconnected') {
+    const lastDisconnect = await sql`
+      SELECT previous_status FROM participant_history
+      WHERE session_code = ${sessionCode}
+        AND device_id = ${deviceId}
+        AND new_status = 'disconnected'
+      ORDER BY changed_at DESC
+      LIMIT 1
+    `;
+    lastDisconnectPreviousStatus = lastDisconnect[0]?.previous_status ?? null;
+  }
+  return expectedRejoinStatus({
+    currentStatus: status,
+    lastDisconnectPreviousStatus,
+  });
 };
 
 /** Host-provided bearer credential, verified against the stored hash. */
@@ -57,6 +88,7 @@ export const createSession = async (req, res) => {
   const requestedDuration = req.body?.duration ?? 60;
   const duration = Number(requestedDuration);
   const deviceId = normalizeDeviceId(req.body?.deviceId);
+  setLogContext(req, { role: 'host' });
 
   if (!Number.isInteger(duration) || duration < 1 || duration > 1440) {
     return res.status(400).json({
@@ -90,12 +122,27 @@ export const createSession = async (req, res) => {
       )
       RETURNING code, expires_at
     `;
+    setLogContext(req, { sessionCode: result[0].code, role: 'host', status: 'host' });
+    logger.info('session.created', {
+      requestId: req.requestId,
+      sessionCode: result[0].code,
+      role: 'host',
+      durationMinutes: duration,
+      expiresAt: result[0].expires_at,
+    });
     res.status(201).json({
       sessionCode: result[0].code,
       expiresAt: result[0].expires_at,
       token,
     });
   } catch (err) {
+    logger.error('db.operation.failed', {
+      requestId: req.requestId,
+      operation: 'session.create',
+      sessionCode: code,
+      role: 'host',
+      error: err,
+    });
     res
       .status(500)
       .json({ error: 'Internal Server Error', details: err.message });
@@ -172,9 +219,12 @@ export const joinSession = async (req, res, next) => {
     // Declared here: the value is read below after the if/else.
     let upserted;
     if (existing[0]) {
-      // Reconnecting participant - preserve status if allowed
-      const canReconnect = existing[0].status !== 'left';
-      const newStatus = canReconnect ? existing[0].status : 'pending';
+      // Reconnecting participant - preserve status if allowed. A guest who
+      // dropped while pending returns as pending; one who dropped while
+      // approved keeps approval.
+      const newStatus = existing[0].status === 'left'
+        ? 'pending'
+        : await resolveRejoinStatus(sessionCode, deviceId, existing[0].status);
       
       upserted = await sql`
         INSERT INTO participants (
@@ -211,22 +261,51 @@ export const joinSession = async (req, res, next) => {
     }
 
     const participantName = upserted[0]?.name ?? displayName;
+    const effectiveStatus = upserted[0]?.status ?? 'pending';
+    const joinEvent = existing[0] ? 'rejoin' : 'join';
+    setLogContext(req, { sessionCode, role: 'guest', status: effectiveStatus });
+
     const notified = await publishParticipantStatus(sessionCode, {
       deviceId,
       name: participantName || '',
-      status: 'pending',
-      event: 'join',
+      status: effectiveStatus,
+      event: joinEvent,
     });
+    logger.info('session.join.requested', {
+      requestId: req.requestId,
+      sessionCode,
+      role: 'guest',
+      status: effectiveStatus,
+      joinType: joinEvent,
+      sessionStarted: Boolean(session[0].started_at),
+      notified,
+    });
+    if (!notified) {
+      logger.warn('ably.publish.not_delivered', {
+        requestId: req.requestId,
+        sessionCode,
+        role: 'guest',
+        status: effectiveStatus,
+        operation: joinEvent,
+      });
+    }
 
     res.status(200).json({
       success: true,
       session: { code: session[0].code, id: session[0].id },
       token: newToken,
-      status: 'pending',
+      status: effectiveStatus,
       sessionStarted: Boolean(session[0].started_at),
       notified,
     });
   } catch (err) {
+    logger.error('db.operation.failed', {
+      requestId: req.requestId,
+      operation: 'session.join',
+      sessionCode,
+      role: 'guest',
+      error: err,
+    });
     next(err);
   }
 };
@@ -283,6 +362,14 @@ export const endSession = async (req, res) => {
       `session_${sessionCode}`,
       'manual_termination',
     );
+    setLogContext(req, { sessionCode, role: 'host', status: 'ended' });
+    logger.info('session.ended', {
+      requestId: req.requestId,
+      sessionCode,
+      role: 'host',
+      reason: 'manual_termination',
+      notified,
+    });
 
     res.status(200).json({
       success: true,
@@ -290,7 +377,13 @@ export const endSession = async (req, res) => {
       notified,
     });
   } catch (err) {
-    console.error('Purge Error:', err.message);
+    logger.error('db.operation.failed', {
+      requestId: req.requestId,
+      operation: 'session.end',
+      sessionCode,
+      role: 'host',
+      error: err,
+    });
     res.status(500).json({ error: 'Internal Server Error during purge' });
   }
 };
@@ -337,7 +430,7 @@ export const getSessionDetails = async (req, res) => {
     }
 
     // Authorization before anything else: no path, no session rows, no
-    // hints about whether the room exists.
+    // hints about whether the room exists. Guests must be approved.
     const identity = await resolveSessionIdentity({
       session,
       sessionCode,
@@ -378,7 +471,12 @@ export const getSessionDetails = async (req, res) => {
       sessionStarted: Boolean(session.started_at),
     });
   } catch (err) {
-    console.error(err);
+    logger.error('db.operation.failed', {
+      requestId: req.requestId,
+      operation: 'session.details',
+      sessionCode,
+      error: err,
+    });
     res.status(500).json({ error: 'Failed to fetch history' });
   }
 };
@@ -424,6 +522,16 @@ export const approveParticipant = async (req, res) => {
     }
 
     if (approve) {
+      const existing = await sql`
+        SELECT status FROM participants
+        WHERE session_code = ${sessionCode} AND device_id = ${targetDeviceId}
+        LIMIT 1
+      `;
+      if (existing.length === 0) {
+        return res
+          .status(404)
+          .json({ error: 'Participant request not found' });
+      }
       const rows = await sql`
         UPDATE participants
         SET status = 'approved'
@@ -435,12 +543,42 @@ export const approveParticipant = async (req, res) => {
           .status(404)
           .json({ error: 'Participant request not found' });
       }
+      if (existing[0].status !== 'approved') {
+        await sql`
+          INSERT INTO participant_history (
+            session_code, device_id, previous_status, new_status,
+            event_type, triggered_by
+          ) VALUES (
+            ${sessionCode}, ${targetDeviceId}, ${existing[0].status}, 'approved',
+            'approval', 'host'
+          )
+        `;
+      }
       const notified = await publishParticipantStatus(sessionCode, {
         deviceId: targetDeviceId,
         name: rows[0].name ?? '',
         status: 'approved',
         event: 'approval',
       });
+      setLogContext(req, { sessionCode, role: 'host', status: 'approved' });
+      logger.info('session.participant.approved', {
+        requestId: req.requestId,
+        sessionCode,
+        role: 'guest',
+        previousStatus: existing[0].status,
+        status: 'approved',
+        triggeredBy: 'host',
+        notified,
+      });
+      if (!notified) {
+        logger.warn('ably.publish.not_delivered', {
+          requestId: req.requestId,
+          sessionCode,
+          role: 'guest',
+          status: 'approved',
+          operation: 'approval',
+        });
+      }
       return res.status(200).json({
         success: true,
         deviceId: targetDeviceId,
@@ -463,6 +601,15 @@ export const approveParticipant = async (req, res) => {
       status: 'rejected',
       event: 'rejection',
     });
+    setLogContext(req, { sessionCode, role: 'host', status: 'rejected' });
+    logger.info('session.participant.rejected', {
+      requestId: req.requestId,
+      sessionCode,
+      role: 'guest',
+      status: 'rejected',
+      triggeredBy: 'host',
+      notified,
+    });
     return res.status(200).json({
       success: true,
       deviceId: targetDeviceId,
@@ -470,7 +617,13 @@ export const approveParticipant = async (req, res) => {
       notified,
     });
   } catch (err) {
-    console.error('Approve participant failed:', err.message);
+    logger.error('db.operation.failed', {
+      requestId: req.requestId,
+      operation: 'session.approve',
+      sessionCode,
+      role: 'host',
+      error: err,
+    });
     return res.status(500).json({ error: 'Failed to update participant' });
   }
 };
@@ -521,6 +674,22 @@ export const startSession = async (req, res) => {
       RETURNING started_at
     `;
     const notified = await publishSessionStarted(sessionCode);
+    setLogContext(req, { sessionCode, role: 'host', status: 'started' });
+    logger.info('session.started', {
+      requestId: req.requestId,
+      sessionCode,
+      role: 'host',
+      approvedCount: Number(approved[0]?.count ?? 0),
+      notified,
+    });
+    if (!notified) {
+      logger.warn('ably.publish.not_delivered', {
+        requestId: req.requestId,
+        sessionCode,
+        role: 'host',
+        operation: 'start',
+      });
+    }
 
     return res.status(200).json({
       success: true,
@@ -528,7 +697,13 @@ export const startSession = async (req, res) => {
       notified,
     });
   } catch (err) {
-    console.error('Start session failed:', err.message);
+    logger.error('db.operation.failed', {
+      requestId: req.requestId,
+      operation: 'session.start',
+      sessionCode,
+      role: 'host',
+      error: err,
+    });
     return res.status(500).json({ error: 'Failed to start session' });
   }
 };
@@ -576,7 +751,13 @@ export const getParticipants = async (req, res) => {
       })),
     });
   } catch (err) {
-    console.error('List participants failed:', err.message);
+    logger.error('db.operation.failed', {
+      requestId: req.requestId,
+      operation: 'session.list_participants',
+      sessionCode,
+      role: 'host',
+      error: err,
+    });
     return res.status(500).json({ error: 'Failed to list participants' });
   }
 };
@@ -655,6 +836,15 @@ export const leaveSession = async (req, res) => {
       status: 'left',
       event: 'leave',
     });
+    setLogContext(req, { sessionCode, role: 'guest', status: 'left' });
+    logger.info('session.participant.left', {
+      requestId: req.requestId,
+      sessionCode,
+      role: 'guest',
+      previousStatus: participant[0].status,
+      status: 'left',
+      notified,
+    });
 
     res.status(200).json({
       success: true,
@@ -663,7 +853,13 @@ export const leaveSession = async (req, res) => {
       notified,
     });
   } catch (err) {
-    console.error('Leave session failed:', err.message);
+    logger.error('db.operation.failed', {
+      requestId: req.requestId,
+      operation: 'session.leave',
+      sessionCode,
+      role: 'guest',
+      error: err,
+    });
     res.status(500).json({ error: 'Failed to process leave request' });
   }
 };
@@ -716,9 +912,13 @@ export const reconnectSession = async (req, res) => {
       return res.status(403).json({ error: 'Participant has left the session and must join again' });
     }
 
-    // If participant was previously approved, restore that status
-    // If they were pending or rejected, they need to be approved again
-    const newStatus = participant[0].status === 'approved' ? 'approved' : 'pending';
+    // Restore approval if the participant was already approved, or if they
+    // disconnected directly from an approved state.
+    const newStatus = await resolveRejoinStatus(
+      sessionCode,
+      deviceId,
+      participant[0].status,
+    );
     
     // Update participant status and clear disconnect timestamp
     const updated = await sql`
@@ -746,16 +946,33 @@ export const reconnectSession = async (req, res) => {
       status: newStatus,
       event: 'reconnect',
     });
+    setLogContext(req, { sessionCode, role: 'guest', status: newStatus });
+    logger.info('session.participant.reconnected', {
+      requestId: req.requestId,
+      sessionCode,
+      role: 'guest',
+      previousStatus: participant[0].status,
+      status: newStatus,
+      sessionStarted: Boolean(session.started_at),
+      notified,
+    });
 
     res.status(200).json({
       success: true,
       deviceId,
       status: newStatus,
       previousStatus: participant[0].status,
+      sessionStarted: Boolean(session.started_at),
       notified,
     });
   } catch (err) {
-    console.error('Reconnect session failed:', err.message);
+    logger.error('db.operation.failed', {
+      requestId: req.requestId,
+      operation: 'session.reconnect',
+      sessionCode,
+      role: 'guest',
+      error: err,
+    });
     res.status(500).json({ error: 'Failed to process reconnection request' });
   }
 };
@@ -831,12 +1048,24 @@ export const getParticipantHistory = async (req, res) => {
       })),
     });
   } catch (err) {
-    console.error('Get participant history failed:', err.message);
+    logger.error('db.operation.failed', {
+      requestId: req.requestId,
+      operation: 'session.participant_history',
+      sessionCode,
+      role: 'host',
+      error: err,
+    });
     return res.status(500).json({ error: 'Failed to fetch participant history' });
   }
 };
 
 export const handleAblyPresenceWebhook = async (req, res) => {
+  logger.info('webhook.presence.received', {
+    requestId: req.requestId,
+    hasSignature: Boolean(req.get('X-Ably-Signature')),
+    hasKeyName: Boolean(req.get('X-Ably-Key')),
+  });
+
   // Anyone can POST to this endpoint, and a forged "host left" event would
   // wipe a live session. Only accept requests signed by Ably.
   const verification = verifyAblySignature({
@@ -847,67 +1076,189 @@ export const handleAblyPresenceWebhook = async (req, res) => {
   });
 
   if (!verification.ok) {
-    console.warn(
-      `[presence-webhook] rejected unauthenticated request (${verification.reason})`,
-    );
+    logger.warn('webhook.presence.rejected', {
+      requestId: req.requestId,
+      httpStatus: 401,
+      reason: verification.reason,
+    });
     return res
       .status(401)
       .json({ success: false, error: 'Invalid webhook signature' });
   }
 
   const events = extractPresenceEvents(req.body);
+  logger.info('webhook.presence.validated', {
+    requestId: req.requestId,
+    eventCount: events.length,
+  });
+
+  let processedCount = 0;
+  let ignoredCount = 0;
 
   try {
     for (const event of events) {
       const channelName = event.channel;
       const match = /^session_([A-Za-z0-9]{6})$/.exec(channelName);
-      if (!match) continue;
+      if (!match) {
+        ignoredCount++;
+        logger.info('webhook.presence.ignored', {
+          requestId: req.requestId,
+          channel: channelName,
+          presenceAction: event.action,
+          reason: 'non_lifecycle_channel',
+        });
+        continue;
+      }
 
       const sessionCode = match[1].toUpperCase();
-      if (!isValidSessionCode(sessionCode)) continue;
+      if (!isValidSessionCode(sessionCode)) {
+        ignoredCount++;
+        continue;
+      }
 
       // Only a disconnect removes presence. `present`/`enter`/`update` are
       // noise here.
-      if (event.action !== 'absent' && event.action !== 'leave') continue;
+      if (event.action !== 'absent' && event.action !== 'leave') {
+        ignoredCount++;
+        logger.info('webhook.presence.ignored', {
+          requestId: req.requestId,
+          sessionCode,
+          presenceAction: event.action,
+          reason: 'non_disconnect_action',
+        });
+        continue;
+      }
 
       const clientId = normalizeDeviceId(event.clientId);
-      if (!isValidDeviceId(clientId)) continue;
+      if (!isValidDeviceId(clientId)) {
+        ignoredCount++;
+        logger.info('webhook.presence.ignored', {
+          requestId: req.requestId,
+          sessionCode,
+          presenceAction: event.action,
+          reason: 'invalid_client_id',
+        });
+        continue;
+      }
 
       const session = await findSession(sessionCode);
-      if (!session || !isSessionActive(session)) continue;
+      if (!session || !isSessionActive(session)) {
+        ignoredCount++;
+        logger.info('webhook.presence.ignored', {
+          requestId: req.requestId,
+          sessionCode,
+          presenceAction: event.action,
+          reason: !session ? 'session_not_found' : 'session_inactive',
+        });
+        continue;
+      }
 
       if (isHost(session, clientId)) {
-        console.log(
-          `Host crash detected for session ${sessionCode}; purging atomically.`,
-        );
-        await purgeSession(sessionCode);
-        await publishSessionEnded(channelName, 'host_disconnected');
+        // A temporary host network drop must never end or purge the session.
+        // Session row, participant rows and approved guest identities are
+        // preserved so the host can reconnect; explicit termination stays
+        // on the authenticated POST /session/end path.
+        const action = decidePresenceAction({
+          eventAction: event.action,
+          isHostMember: true,
+          participantStatus: null,
+        });
+        if (action === 'preserve_session') {
+          processedCount++;
+          logger.warn('webhook.presence.processed', {
+            requestId: req.requestId,
+            sessionCode,
+            role: 'host',
+            presenceAction: event.action,
+            outcome: 'session_preserved',
+          });
+        } else {
+          ignoredCount++;
+        }
+        continue;
       } else {
-        // Update participant status to 'disconnected' when they leave
+        // Only mark active participants (pending/approved) as disconnected so
+        // explicit leaves and rejections are never overwritten.
+        const existing = await sql`
+          SELECT status, name FROM participants
+          WHERE session_code = ${sessionCode} AND device_id = ${clientId}
+          LIMIT 1
+        `;
+        const action = decidePresenceAction({
+          eventAction: event.action,
+          isHostMember: false,
+          participantStatus: existing[0]?.status,
+        });
+        if (action !== 'mark_disconnected') {
+          ignoredCount++;
+          logger.info('webhook.presence.ignored', {
+            requestId: req.requestId,
+            sessionCode,
+            role: 'guest',
+            status: existing[0]?.status ?? 'unknown',
+            presenceAction: event.action,
+            reason: 'status_not_transitionable',
+          });
+          continue;
+        }
+
         await sql`
-          UPDATE participants 
+          UPDATE participants
           SET status = 'disconnected', last_seen = NOW()
           WHERE session_code = ${sessionCode} AND device_id = ${clientId}
         `;
-        
+
+        await sql`
+          INSERT INTO participant_history (
+            session_code, device_id, previous_status, new_status,
+            event_type, triggered_by
+          ) VALUES (
+            ${sessionCode}, ${clientId}, ${existing[0].status}, 'disconnected',
+            'disconnect', 'system'
+          )
+        `;
+
         // Notify other participants about the disconnect
-        await publishParticipantStatus(sessionCode, {
+        const notified = await publishParticipantStatus(sessionCode, {
           deviceId: clientId,
-          name: 'Participant',
+          name: existing[0].name || 'Participant',
           status: 'disconnected',
           event: 'disconnect',
         });
-        
-        console.log(
-          `Guest ${clientId} disconnected from ${sessionCode}; status updated to disconnected.`,
-        );
+
+        processedCount++;
+        logger.info('session.participant.disconnected', {
+          requestId: req.requestId,
+          sessionCode,
+          role: 'guest',
+          previousStatus: existing[0].status,
+          status: 'disconnected',
+          presenceAction: event.action,
+          notified,
+        });
+        logger.info('webhook.presence.processed', {
+          requestId: req.requestId,
+          sessionCode,
+          role: 'guest',
+          presenceAction: event.action,
+          previousStatus: existing[0].status,
+          status: 'disconnected',
+          outcome: 'marked_disconnected',
+          notified,
+        });
       }
     }
 
+    setLogContext(req, { processedCount, ignoredCount });
     res.status(200).json({ success: true });
   } catch (err) {
-    // 5xx makes Ably retry, which matters now that the purge is atomic.
-    console.error('Presence Webhook Failure:', err.message);
+    // 5xx makes Ably retry, which matters for durable participant updates.
+    logger.error('webhook.presence.failed', {
+      requestId: req.requestId,
+      processedCount,
+      ignoredCount,
+      error: err,
+    });
     res.status(500).json({ success: false, error: 'Webhook processing failed' });
   }
 };

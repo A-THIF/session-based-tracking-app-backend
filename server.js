@@ -1,28 +1,17 @@
 import 'dotenv/config';
-import rateLimit from 'express-rate-limit';
 import app from './src/app.js';
 import { initDb, sql } from './src/db/db.js';
 import userRoutes from './src/routes/userRoutes.js';
 import authRoutes from './src/routes/authRoutes.js';
 import sessionRoutes from './src/routes/sessionRoutes.js';
 import { purgeSessions } from './src/services/sessionLifecycle.js';
+import { logger } from './src/utils/logger.js';
 
 const PORT = process.env.PORT || 3000;
 
-// 🛡️ Identity & IP-based Rate Limiter
-const limiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  max: 50,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { error: "Too many requests, please try again after 15 minutes" }
-});
-
-app.set('trust proxy', 1);
-
-// 🟢 Apply Limiter to sensitive routes
-app.use('/session', limiter);
-app.use('/auth', limiter);
+// 🛡️ Rate limiting for /session and /auth is mounted in app.js BEFORE the
+// route handlers so it actually executes. The old copy here ran after the
+// routes had already been registered and therefore never applied.
 
 // 🛣️ Route Registration
 app.use('/user', userRoutes);
@@ -48,9 +37,16 @@ setInterval(async () => {
     // Atomic: an expired session is purged completely or not at all.
     await purgeSessions(codes);
 
-    console.log(`🗑️ Purged ${codes.length} expired sessions`);
+    logger.info('session.expired', {
+      count: codes.length,
+      sessionCodes: codes,
+      reason: 'expired',
+    });
   } catch (err) {
-    console.error("Janitor Error:", err.message);
+    logger.error('db.operation.failed', {
+      operation: 'session.expiry_janitor',
+      error: err,
+    });
   }
 }, 60 * 60 * 1000);
 

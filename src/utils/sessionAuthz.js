@@ -130,6 +130,132 @@ export const isActiveParticipant = (status) => {
   return status === 'pending' || status === 'approved';
 };
 
+/**
+ * Channel names used for realtime traffic.
+ *
+ * Lifecycle traffic (session_state, participant_status) and presence stay on
+ * the base channel. Peer location updates and tracking spotlight signals use
+ * a separate location channel so pending guests can follow approval/start
+ * without ever being able to subscribe to location data.
+ */
+export const ablyLifecycleChannelName = (sessionCode) =>
+  `session_${sessionCode}`;
+
+export const ablyLocationChannelName = (sessionCode) =>
+  `session_${sessionCode}_location`;
+
+/**
+ * Computes Ably capabilities for the lifecycle channel.
+ * - Host / approved guest: full publish/subscribe/presence/history.
+ * - Pending / disconnected guest: subscribe + presence only so they can
+ *   wait for approval and session_state events without publishing locations.
+ * - Rejected / left / unknown: null (token issuance denied).
+ */
+export const ablyCapabilitiesForMember = ({ isHost: memberIsHost, status }) => {
+  if (memberIsHost || canAccessSessionResources(status)) {
+    return ['subscribe', 'presence', 'publish', 'history'];
+  }
+  if (status === 'pending' || status === 'disconnected') {
+    return ['subscribe', 'presence'];
+  }
+  return null;
+};
+
+/**
+ * Computes Ably capabilities for the separate location channel.
+ * Only the host and approved guests may subscribe to or publish on it.
+ * Pending/disconnected guests receive no capability for this channel at all,
+ * so Ably rejects any attach/subscribe/publish attempt.
+ */
+export const ablyLocationCapabilitiesForMember = ({
+  isHost: memberIsHost,
+  status,
+}) => {
+  if (memberIsHost || canAccessSessionResources(status)) {
+    return ['subscribe', 'publish', 'history'];
+  }
+  return null;
+};
+
+/**
+ * Builds the exact channel-capability map handed to Ably when issuing a
+ * token. Channel names are matched exactly by Ably: granting the base
+ * lifecycle channel does not grant the `_location` channel.
+ * Returns null when the member must not receive a token at all.
+ */
+export const ablyCapabilityMapForMember = ({
+  sessionCode,
+  isHost: memberIsHost,
+  status,
+}) => {
+  const lifecycle = ablyCapabilitiesForMember({
+    isHost: memberIsHost,
+    status,
+  });
+  if (!lifecycle) return null;
+
+  const capabilityMap = {
+    [ablyLifecycleChannelName(sessionCode)]: lifecycle,
+  };
+
+  const location = ablyLocationCapabilitiesForMember({
+    isHost: memberIsHost,
+    status,
+  });
+  if (location) {
+    capabilityMap[ablyLocationChannelName(sessionCode)] = location;
+  }
+
+  return capabilityMap;
+};
+
+/**
+ * Decides what a signed presence webhook event should do.
+ *
+ * Temporary host disconnects are NOT terminations: the session row,
+ * participant rows and approved guest identities are preserved so the host
+ * can reconnect. Only an explicit authenticated `endSession` (or expiry)
+ * purges a session.
+ */
+export const decidePresenceAction = ({
+  eventAction,
+  isHostMember,
+  participantStatus,
+}) => {
+  if (eventAction !== 'absent' && eventAction !== 'leave') {
+    return 'ignore';
+  }
+  if (isHostMember) {
+    return 'preserve_session';
+  }
+  if (participantStatus === 'pending' || participantStatus === 'approved') {
+    return 'mark_disconnected';
+  }
+  return 'ignore';
+};
+
+/**
+ * Pure status-resolution rule used by join/reconnect:
+ * - approved stays approved, pending stays pending
+ * - disconnected is restored to approved only when the last disconnect came
+ *   directly from approved; otherwise the guest must be approved again
+ * - left/rejected/unknown start over as pending
+ */
+export const expectedRejoinStatus = ({
+  currentStatus,
+  lastDisconnectPreviousStatus,
+}) => {
+  if (currentStatus === 'approved' || currentStatus === 'pending') {
+    return currentStatus;
+  }
+  if (currentStatus === 'disconnected') {
+    return lastDisconnectPreviousStatus === 'approved'
+      ? 'approved'
+      : 'pending';
+  }
+  return 'pending';
+};
+
 /** Reads the bearer credential from the header, query string or JSON body. */
 export const readSessionToken = (req) => {
   const candidates = [
