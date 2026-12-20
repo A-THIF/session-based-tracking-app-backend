@@ -1,4 +1,5 @@
 import { neon } from "@neondatabase/serverless";
+import { ensureParticipantStatusSchema } from "./participantStatusMigration.js";
 
 // DB connection
 export const sql = neon(process.env.DATABASE_URL);
@@ -126,13 +127,6 @@ await sql`
       ADD COLUMN IF NOT EXISTS name VARCHAR(100);
     `;
 
-    // Host approval workflow: every participant starts pending until the host
-    // approves them (including rejoining devices).
-    await sql`
-      ALTER TABLE participants
-      ADD COLUMN IF NOT EXISTS status VARCHAR(20) NOT NULL DEFAULT 'pending';
-    `;
-
     // Add last_seen timestamp for connectivity tracking
     await sql`
       ALTER TABLE participants
@@ -145,12 +139,11 @@ await sql`
       ADD COLUMN IF NOT EXISTS left_at TIMESTAMPTZ;
     `;
 
-    // Add check constraint for valid participant statuses
-    await sql`
-      ALTER TABLE participants
-      ADD CONSTRAINT IF NOT EXISTS valid_participant_status
-      CHECK (status IN ('pending', 'approved', 'rejected', 'left', 'disconnected'));
-    `;
+    // Host approval workflow: every participant starts pending until the host
+    // approves them (including rejoining devices). This is idempotent and
+    // never rewrites an existing approved/pending status — see the module for
+    // the reasoning (the old NOT NULL DEFAULT form backfilled every row).
+    await ensureParticipantStatusSchema(sql);
 
     console.log("🐘 Database ready");
   } catch (err) {
