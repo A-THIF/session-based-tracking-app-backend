@@ -64,6 +64,28 @@ export const initDb = async () => {
     `;
 
     // =========================
+    // 3.1 Participant History Table
+    // =========================
+    await sql`
+      CREATE TABLE IF NOT EXISTS participant_history (
+        id SERIAL PRIMARY KEY,
+        session_code VARCHAR(6) REFERENCES sessions(code) ON DELETE CASCADE,
+        device_id VARCHAR(100) NOT NULL,
+        previous_status VARCHAR(20),
+        new_status VARCHAR(20) NOT NULL,
+        changed_at TIMESTAMPTZ DEFAULT NOW(),
+        event_type VARCHAR(50) NOT NULL, -- join, approve, reject, leave, reconnect, disconnect
+        triggered_by VARCHAR(50) -- host, system, participant
+      );
+    `;
+
+    // Add index for faster participant history queries
+    await sql`
+      CREATE INDEX IF NOT EXISTS participant_history_session_device_time
+      ON participant_history (session_code, device_id, changed_at DESC);
+    `;
+
+    // =========================
 // 4. Users Table
 // =========================
 await sql`
@@ -109,6 +131,25 @@ await sql`
     await sql`
       ALTER TABLE participants
       ADD COLUMN IF NOT EXISTS status VARCHAR(20) NOT NULL DEFAULT 'pending';
+    `;
+
+    // Add last_seen timestamp for connectivity tracking
+    await sql`
+      ALTER TABLE participants
+      ADD COLUMN IF NOT EXISTS last_seen TIMESTAMPTZ;
+    `;
+
+    // Add left_at timestamp for explicit departures
+    await sql`
+      ALTER TABLE participants
+      ADD COLUMN IF NOT EXISTS left_at TIMESTAMPTZ;
+    `;
+
+    // Add check constraint for valid participant statuses
+    await sql`
+      ALTER TABLE participants
+      ADD CONSTRAINT IF NOT EXISTS valid_participant_status
+      CHECK (status IN ('pending', 'approved', 'rejected', 'left', 'disconnected'));
     `;
 
     console.log("🐘 Database ready");

@@ -6,6 +6,7 @@ import {
   normalizeDeviceId,
   readSessionToken,
   isSessionActive,
+  canAccessSessionResources,
 } from '../utils/sessionAuthz.js';
 import { resolveSessionIdentity } from '../services/sessionIdentity.js';
 import {
@@ -63,12 +64,7 @@ const authorizeRouteRequest = async (req) => {
 
   // Routing is only for members the host has admitted.
   if (!identity.isHost) {
-    const rows = await sql`
-      SELECT status FROM participants
-      WHERE session_code = ${sessionCode} AND device_id = ${identity.deviceId}
-      LIMIT 1
-    `;
-    if (rows[0]?.status !== 'approved') {
+    if (!canAccessSessionResources(identity.status)) {
       return {
         ok: false,
         status: 403,

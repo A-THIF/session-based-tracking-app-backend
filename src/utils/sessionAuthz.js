@@ -100,6 +100,36 @@ export const verifySessionToken = (token, expectedHash) => {
   return safeEqual(actual, expectedHash);
 };
 
+/**
+ * Validates participant status for authorization decisions.
+ * Only 'approved' participants can access session data and publish locations.
+ */
+export const isValidParticipantStatus = (status) => {
+  return status === 'approved';
+};
+
+/**
+ * Checks if a participant can access session resources (locations, Ably channels).
+ */
+export const canAccessSessionResources = (status) => {
+  return status === 'approved';
+};
+
+/**
+ * Checks if a participant can reconnect to a session.
+ * 'left' participants cannot reconnect, others can with proper credentials.
+ */
+export const canReconnect = (status) => {
+  return status !== 'left';
+};
+
+/**
+ * Validates that a participant is active (not left or disconnected).
+ */
+export const isActiveParticipant = (status) => {
+  return status === 'pending' || status === 'approved';
+};
+
 /** Reads the bearer credential from the header, query string or JSON body. */
 export const readSessionToken = (req) => {
   const candidates = [

@@ -4,6 +4,8 @@ import {
   isValidDeviceId,
   hasValidHost,
   verifySessionToken,
+  canAccessSessionResources,
+  isValidParticipantStatus,
 } from '../utils/sessionAuthz.js';
 
 /**
@@ -44,7 +46,7 @@ export const resolveSessionIdentity = async ({
 
   const normalized = normalizeDeviceId(deviceId);
   const rows = await sql`
-    SELECT token_hash FROM participants
+    SELECT token_hash, status FROM participants
     WHERE session_code = ${sessionCode} AND device_id = ${normalized}
     LIMIT 1
   `;
@@ -53,5 +55,10 @@ export const resolveSessionIdentity = async ({
     return { ok: false, status: 403, error: 'Not a member of this session' };
   }
 
-  return { ok: true, deviceId: normalized, isHost: false };
+  // Additional status validation for guest participants
+  if (!isHost && !isValidParticipantStatus(rows[0].status)) {
+    return { ok: false, status: 403, error: 'Participant access not authorized' };
+  }
+
+  return { ok: true, deviceId: normalized, isHost: false, status: rows[0].status };
 };

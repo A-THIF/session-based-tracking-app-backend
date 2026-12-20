@@ -149,7 +149,7 @@ export const joinSession = async (req, res, next) => {
     // it can rotate it: otherwise any member could rejoin under another
     // member's device id and take their session over.
     const existing = await sql`
-      SELECT token_hash FROM participants
+      SELECT token_hash, status FROM participants
       WHERE session_code = ${sessionCode} AND device_id = ${deviceId}
       LIMIT 1
     `;
@@ -167,24 +167,46 @@ export const joinSession = async (req, res, next) => {
     }
 
     const newToken = generateSessionToken();
-    // Both first-time joins and rejoins start as `pending`. A returning device
-    // must be approved by the host again before it can resume tracking; any
-    // previous approval/status is deliberately reset here.
-    const upserted = await sql`
-      INSERT INTO participants (
-        session_code, device_id, joined_at, token_hash, name, status
-      )
-      VALUES (
-        ${sessionCode}, ${deviceId}, NOW(), ${hashSessionToken(newToken)},
-        ${displayName || null}, 'pending'
-      )
-      ON CONFLICT (session_code, device_id)
-      DO UPDATE SET
-        token_hash = EXCLUDED.token_hash,
-        status = 'pending',
-        name = COALESCE(EXCLUDED.name, participants.name)
-      RETURNING name, status
-    `;
+    
+    // Handle reconnections properly - preserve status if reconnecting, reset only for first-time joins
+    if (existing[0]) {
+      // Reconnecting participant - preserve status if allowed
+      const canReconnect = existing[0].status !== 'left';
+      const newStatus = canReconnect ? existing[0].status : 'pending';
+      
+      const upserted = await sql`
+        INSERT INTO participants (
+          session_code, device_id, joined_at, token_hash, name, status
+        )
+        VALUES (
+          ${sessionCode}, ${deviceId}, NOW(), ${hashSessionToken(newToken)},
+          ${displayName || null}, ${newStatus}
+        )
+        ON CONFLICT (session_code, device_id)
+        DO UPDATE SET
+          token_hash = EXCLUDED.token_hash,
+          status = ${newStatus},
+          name = COALESCE(EXCLUDED.name, participants.name)
+        RETURNING name, status
+      `;
+    } else {
+      // First-time join
+      const upserted = await sql`
+        INSERT INTO participants (
+          session_code, device_id, joined_at, token_hash, name, status
+        )
+        VALUES (
+          ${sessionCode}, ${deviceId}, NOW(), ${hashSessionToken(newToken)},
+          ${displayName || null}, 'pending'
+        )
+        ON CONFLICT (session_code, device_id)
+        DO UPDATE SET
+          token_hash = EXCLUDED.token_hash,
+          status = 'pending',
+          name = COALESCE(EXCLUDED.name, participants.name)
+        RETURNING name, status
+      `;
+    }
 
     const participantName = upserted[0]?.name ?? displayName;
     const notified = await publishParticipantStatus(sessionCode, {
@@ -557,6 +579,261 @@ export const getParticipants = async (req, res) => {
   }
 };
 
+/**
+ * Participant explicitly leaves the session.
+ * Updates participant status to 'left' and notifies other participants.
+ */
+export const leaveSession = async (req, res) => {
+  const sessionCode = normalizeSessionCode(req.body?.code);
+  const deviceId = normalizeDeviceId(req.body?.deviceId);
+  const token = readSessionToken(req);
+
+  if (!isValidSessionCode(sessionCode)) {
+    return res.status(400).json({ error: 'Valid session code required' });
+  }
+  if (!isValidDeviceId(deviceId)) {
+    return res.status(400).json({ error: 'Valid deviceId required' });
+  }
+  if (!token) {
+    return res.status(401).json({ error: 'Session credential required' });
+  }
+
+  try {
+    const session = await findSession(sessionCode);
+    if (!session) {
+      return res.status(404).json({ error: 'Session not found' });
+    }
+    if (!isSessionActive(session)) {
+      return res.status(410).json({ error: 'Session is no longer active' });
+    }
+
+    // Verify the participant is actually a member
+    const participant = await sql`
+      SELECT device_id, name, status FROM participants
+      WHERE session_code = ${sessionCode} AND device_id = ${deviceId}
+      LIMIT 1
+    `;
+    if (!participant[0]) {
+      return res.status(404).json({ error: 'Participant not found in session' });
+    }
+
+    // Verify the token matches the participant
+    if (!verifySessionToken(token, participant[0].token_hash)) {
+      return res.status(403).json({ error: 'Invalid session credential for this participant' });
+    }
+
+    // Don't allow leaving if already left
+    if (participant[0].status === 'left') {
+      return res.status(400).json({ error: 'Participant has already left the session' });
+    }
+
+    // Update participant status to 'left' and clear token hash to prevent reuse
+    const updated = await sql`
+      UPDATE participants 
+      SET status = 'left', left_at = NOW(), token_hash = NULL
+      WHERE session_code = ${sessionCode} AND device_id = ${deviceId}
+      RETURNING device_id, name, status
+    `;
+
+    // Record the state change in history
+    await sql`
+      INSERT INTO participant_history (
+        session_code, device_id, previous_status, new_status, 
+        event_type, triggered_by
+      ) VALUES (
+        ${sessionCode}, ${deviceId}, ${participant[0].status}, 'left',
+        'leave', 'participant'
+      )
+    `;
+
+    // Notify other participants about the departure
+    const notified = await publishParticipantStatus(sessionCode, {
+      deviceId,
+      name: participant[0].name || '',
+      status: 'left',
+      event: 'leave',
+    });
+
+    res.status(200).json({
+      success: true,
+      deviceId,
+      status: 'left',
+      notified,
+    });
+  } catch (err) {
+    console.error('Leave session failed:', err.message);
+    res.status(500).json({ error: 'Failed to process leave request' });
+  }
+};
+
+/**
+ * Participant reconnects after temporary disconnect.
+ * Preserves approval status if previously approved.
+ */
+export const reconnectSession = async (req, res) => {
+  const sessionCode = normalizeSessionCode(req.body?.code);
+  const deviceId = normalizeDeviceId(req.body?.deviceId);
+  const token = readSessionToken(req);
+
+  if (!isValidSessionCode(sessionCode)) {
+    return res.status(400).json({ error: 'Valid session code required' });
+  }
+  if (!isValidDeviceId(deviceId)) {
+    return res.status(400).json({ error: 'Valid deviceId required' });
+  }
+  if (!token) {
+    return res.status(401).json({ error: 'Session credential required' });
+  }
+
+  try {
+    const session = await findSession(sessionCode);
+    if (!session) {
+      return res.status(404).json({ error: 'Session not found' });
+    }
+    if (!isSessionActive(session)) {
+      return res.status(410).json({ error: 'Session is no longer active' });
+    }
+
+    // Verify the participant is actually a member
+    const participant = await sql`
+      SELECT device_id, name, status, token_hash FROM participants
+      WHERE session_code = ${sessionCode} AND device_id = ${deviceId}
+      LIMIT 1
+    `;
+    if (!participant[0]) {
+      return res.status(404).json({ error: 'Participant not found in session' });
+    }
+
+    // Verify the token matches the participant
+    if (!verifySessionToken(token, participant[0].token_hash)) {
+      return res.status(403).json({ error: 'Invalid session credential for this participant' });
+    }
+
+    // LEFT participants cannot reconnect - they must join as a new participant
+    if (participant[0].status === 'left') {
+      return res.status(403).json({ error: 'Participant has left the session and must join again' });
+    }
+
+    // If participant was previously approved, restore that status
+    // If they were pending or rejected, they need to be approved again
+    const newStatus = participant[0].status === 'approved' ? 'approved' : 'pending';
+    
+    // Update participant status and clear disconnect timestamp
+    const updated = await sql`
+      UPDATE participants 
+      SET status = ${newStatus}, left_at = NULL
+      WHERE session_code = ${sessionCode} AND device_id = ${deviceId}
+      RETURNING device_id, name, status
+    `;
+
+    // Record the state change in history
+    await sql`
+      INSERT INTO participant_history (
+        session_code, device_id, previous_status, new_status, 
+        event_type, triggered_by
+      ) VALUES (
+        ${sessionCode}, ${deviceId}, ${participant[0].status}, ${newStatus},
+        'reconnect', 'participant'
+      )
+    `;
+
+    // Notify other participants about the reconnection
+    const notified = await publishParticipantStatus(sessionCode, {
+      deviceId,
+      name: participant[0].name || '',
+      status: newStatus,
+      event: 'reconnect',
+    });
+
+    res.status(200).json({
+      success: true,
+      deviceId,
+      status: newStatus,
+      previousStatus: participant[0].status,
+      notified,
+    });
+  } catch (err) {
+    console.error('Reconnect session failed:', err.message);
+    res.status(500).json({ error: 'Failed to process reconnection request' });
+  }
+};
+
+/**
+ * Get participant history for a session.
+ * Only accessible by the session host.
+ */
+export const getParticipantHistory = async (req, res) => {
+  const sessionCode = normalizeSessionCode(req.params?.code);
+  const token = readSessionToken(req);
+
+  if (!isValidSessionCode(sessionCode)) {
+    return res.status(400).json({ error: 'Valid session code required' });
+  }
+  if (!token) {
+    return res.status(401).json({ error: 'Session credential required' });
+  }
+
+  try {
+    const session = await findSession(sessionCode);
+    if (!session) {
+      return res.status(404).json({ error: 'Session not found' });
+    }
+    if (!isAuthorizedHostToken(session, token)) {
+      return res
+        .status(403)
+        .json({ error: 'Only the session host can view participant history' });
+    }
+    if (!isSessionActive(session)) {
+      return res.status(410).json({ error: 'Session is no longer active' });
+    }
+
+    const deviceId = req.query?.deviceId;
+    let query = sql`
+      SELECT device_id, previous_status, new_status, changed_at, 
+             event_type, triggered_by
+      FROM participant_history
+      WHERE session_code = ${sessionCode}
+    `;
+    
+    if (deviceId && isValidDeviceId(deviceId)) {
+      query = sql`
+        SELECT device_id, previous_status, new_status, changed_at, 
+               event_type, triggered_by
+        FROM participant_history
+        WHERE session_code = ${sessionCode} AND device_id = ${deviceId}
+        ORDER BY changed_at DESC
+        LIMIT 50
+      `;
+    } else {
+      query = sql`
+        SELECT device_id, previous_status, new_status, changed_at, 
+               event_type, triggered_by
+        FROM participant_history
+        WHERE session_code = ${sessionCode}
+        ORDER BY changed_at DESC
+        LIMIT 100
+      `;
+    }
+
+    const history = await query;
+    return res.status(200).json({
+      success: true,
+      sessionCode,
+      history: history.map(row => ({
+        deviceId: row.device_id,
+        previousStatus: row.previous_status,
+        newStatus: row.new_status,
+        changedAt: row.changed_at,
+        eventType: row.event_type,
+        triggeredBy: row.triggered_by,
+      })),
+    });
+  } catch (err) {
+    console.error('Get participant history failed:', err.message);
+    return res.status(500).json({ error: 'Failed to fetch participant history' });
+  }
+};
+
 export const handleAblyPresenceWebhook = async (req, res) => {
   // Anyone can POST to this endpoint, and a forged "host left" event would
   // wipe a live session. Only accept requests signed by Ably.
@@ -604,11 +881,23 @@ export const handleAblyPresenceWebhook = async (req, res) => {
         await purgeSession(sessionCode);
         await publishSessionEnded(channelName, 'host_disconnected');
       } else {
-        // No participant status is tracked; a guest leaving never ends the
-        // session. (The previous `status`/`last_seen_at` update targeted
-        // columns the schema does not have and always failed.)
+        // Update participant status to 'disconnected' when they leave
+        await sql`
+          UPDATE participants 
+          SET status = 'disconnected', last_seen = NOW()
+          WHERE session_code = ${sessionCode} AND device_id = ${clientId}
+        `;
+        
+        // Notify other participants about the disconnect
+        await publishParticipantStatus(sessionCode, {
+          deviceId: clientId,
+          name: 'Participant',
+          status: 'disconnected',
+          event: 'disconnect',
+        });
+        
         console.log(
-          `Guest ${clientId} disconnected from ${sessionCode}; session stays live.`,
+          `Guest ${clientId} disconnected from ${sessionCode}; status updated to disconnected.`,
         );
       }
     }

@@ -7,6 +7,7 @@ import {
   isValidDeviceId,
   isSessionActive,
   readSessionToken,
+  canAccessSessionResources,
 } from '../utils/sessionAuthz.js';
 import { resolveSessionIdentity } from '../services/sessionIdentity.js';
 
@@ -74,6 +75,12 @@ export const generateToken = async (req, res) => {
       });
     }
 
+    // Restrict capabilities based on participant status
+    const capabilities = ['subscribe', 'presence']; // Basic capabilities for all members
+    if (identity.isHost || canAccessSessionResources(identity.status)) {
+      capabilities.push('publish', 'history'); // Full capabilities for approved participants
+    }
+
     const remainingMs = new Date(session.expires_at).getTime() - Date.now();
     const ttl = Math.max(1000, Math.min(MAX_TOKEN_TTL_MS, remainingMs));
 
@@ -81,12 +88,7 @@ export const generateToken = async (req, res) => {
       clientId,
       ttl,
       capability: {
-        [`session_${sessionCode}`]: [
-          'publish',
-          'subscribe',
-          'presence',
-          'history',
-        ],
+        [`session_${sessionCode}`]: capabilities,
       },
     });
 
