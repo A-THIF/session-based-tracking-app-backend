@@ -5,19 +5,22 @@ import authRoutes from './routes/authRoutes.js';
 import userRoutes from './routes/userRoutes.js'; // 1. Add this import
 import mapRoutes from './routes/mapRoutes.js';
 import helmet from 'helmet';
-import { sessionRateLimiter } from './middleware/sessionRateLimit.js';
+import { sessionRateLimiter, mapRateLimiter } from './middleware/sessionRateLimit.js';
 import {
   attachRequestId,
   createHttpLogger,
   createErrorLogger,
 } from './middleware/requestLogger.js';
+import { formatErrorResponse } from './utils/errorResponse.js';
+import { createCorsOptions } from './middleware/corsPolicy.js';
 
 const app = express();
 
 app.set('trust proxy', 1);
 app.use(attachRequestId);
 app.use(createHttpLogger());
-app.use(cors());
+// F-12: only configured browser origins receive CORS headers.
+app.use(cors(createCorsOptions()));
 // Keep the exact request bytes: Ably signs the raw webhook body, so the
 // HMAC can only be verified against the unparsed buffer.
 app.use(
@@ -34,6 +37,8 @@ app.use(helmet());
 // it never executed for /session or /auth.
 app.use('/session', sessionRateLimiter);
 app.use('/auth', sessionRateLimiter);
+// F-09: bound anonymous map style/tile proxy traffic before the routes.
+app.use('/map', mapRateLimiter);
 
 // Routes
 app.use('/session', sessionRoutes);
@@ -51,13 +56,12 @@ app.use((req, res) => {
 });
 
 // ✅ Global Error Standard (Internet Standard)
+// F-10: log the real error server-side, return only a generic body. Exception
+// messages, stack traces and error objects are never echoed to the client.
 app.use(createErrorLogger());
 app.use((err, req, res, next) => {
-  res.status(err.status || 500).json({
-    success: false,
-    message: err.message || "Internal Server Error",
-    error: process.env.NODE_ENV === 'development' ? err : {}
-  });
+  const { status, body } = formatErrorResponse(err);
+  res.status(status).json(body);
 });
 
 export default app;

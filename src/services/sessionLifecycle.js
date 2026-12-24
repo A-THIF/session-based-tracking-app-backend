@@ -9,26 +9,31 @@ import { logger } from '../utils/logger.js';
  * Temporary host disconnects never call this; they preserve the session and
  * participant identities for recovery.
  *
- * The three statements run in one Postgres transaction: either every
- * breadcrumb and participant row is gone and the session is inactive,
- * or nothing changed. Previously a mid-sequence failure could leave a
- * session active with no participants, or participants pointing at a
- * session that still claimed to be live.
+ * F-07: a terminal purge removes every row that references the session —
+ * location history, participant status history, participants and finally the
+ * sessions row itself (host id, token hash, metadata) — in one transaction.
+ * Previously `participant_history` and the `sessions` row survived forever,
+ * contradicting the API message "All session data purged."
+ *
+ * Child tables are deleted first, then the parent session row. Either every
+ * trace is gone or nothing changed.
  */
-export const purgeSession = async (code) =>
-  sql.transaction([
-    sql`DELETE FROM location_history WHERE session_code = ${code}`,
-    sql`DELETE FROM participants WHERE session_code = ${code}`,
-    sql`UPDATE sessions SET is_active = FALSE WHERE code = ${code}`,
+export const purgeSession = async (code, sqlClient = sql) =>
+  sqlClient.transaction([
+    sqlClient`DELETE FROM participant_history WHERE session_code = ${code}`,
+    sqlClient`DELETE FROM location_history WHERE session_code = ${code}`,
+    sqlClient`DELETE FROM participants WHERE session_code = ${code}`,
+    sqlClient`DELETE FROM sessions WHERE code = ${code}`,
   ]);
 
 /** Batched variant used by the expiry janitor. */
-export const purgeSessions = async (codes) => {
+export const purgeSessions = async (codes, sqlClient = sql) => {
   if (!Array.isArray(codes) || codes.length === 0) return [];
-  return sql.transaction([
-    sql`DELETE FROM location_history WHERE session_code = ANY(${codes})`,
-    sql`DELETE FROM participants WHERE session_code = ANY(${codes})`,
-    sql`UPDATE sessions SET is_active = FALSE WHERE code = ANY(${codes})`,
+  return sqlClient.transaction([
+    sqlClient`DELETE FROM participant_history WHERE session_code = ANY(${codes})`,
+    sqlClient`DELETE FROM location_history WHERE session_code = ANY(${codes})`,
+    sqlClient`DELETE FROM participants WHERE session_code = ANY(${codes})`,
+    sqlClient`DELETE FROM sessions WHERE code = ANY(${codes})`,
   ]);
 };
 

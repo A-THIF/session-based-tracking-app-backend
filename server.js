@@ -6,6 +6,7 @@ import authRoutes from './src/routes/authRoutes.js';
 import sessionRoutes from './src/routes/sessionRoutes.js';
 import { purgeSessions } from './src/services/sessionLifecycle.js';
 import { logger } from './src/utils/logger.js';
+import { webhookSigningConfigIssues } from './src/utils/sessionAuthz.js';
 
 const PORT = process.env.PORT || 3000;
 
@@ -19,12 +20,15 @@ app.use('/auth', authRoutes);
 app.use('/session', sessionRoutes);
 
 // 🧹 Optimized Batch Janitor (Matches your latest logs)
+// F-07: scan every 5 minutes (was hourly) and include already-inactive expired
+// rows so leftovers from the previous incomplete purge are also removed.
+const JANITOR_INTERVAL_MS = 5 * 60 * 1000;
 setInterval(async () => {
   console.log("🧹 Janitor scanning...");
   try {
     const expired = await sql`
       SELECT code FROM sessions
-      WHERE expires_at < NOW() AND is_active = TRUE
+      WHERE expires_at < NOW()
     `;
 
     if (expired.length === 0) {
@@ -48,7 +52,39 @@ setInterval(async () => {
       error: err,
     });
   }
-}, 60 * 60 * 1000);
+}, JANITOR_INTERVAL_MS);
+
+// F-10: production should run with NODE_ENV=production (Render env var).
+// Error bodies are already generic regardless, but keep the operator aware.
+if (process.env.NODE_ENV !== 'production') {
+  console.warn('⚠️ NODE_ENV is not "production"');
+  logger.warn('config.node_env.not_production', {
+    nodeEnv: process.env.NODE_ENV || 'unset',
+  });
+}
+
+// F-09: the map style response embeds this backend's public origin in every
+// proxied tile URL. Warn when it is not pinned, because the fallback trusts
+// the request Host header.
+if (!(process.env.PUBLIC_BACKEND_URL || '').trim()) {
+  console.warn(
+    '⚠️ PUBLIC_BACKEND_URL is not set; map style URLs fall back to the request Host header',
+  );
+  logger.warn('config.public_backend_url.missing', {});
+}
+
+// F-04: surface webhook signing misconfiguration at startup instead of
+// discovering it as a silent 401 `unknown-key` in production logs.
+const webhookConfigIssues = webhookSigningConfigIssues({
+  webhookKey: process.env.ABLY_WEBHOOK_KEY,
+  apiKey: process.env.ABLY_API_KEY,
+});
+if (webhookConfigIssues.length > 0) {
+  for (const issue of webhookConfigIssues) {
+    console.warn(`⚠️ Ably webhook config: ${issue}`);
+  }
+  logger.warn('config.ably_webhook.invalid', { issues: webhookConfigIssues });
+}
 
 initDb().then(() => {
   app.listen(PORT, () => console.log(`🚀 Trace Server running on port ${PORT}`));

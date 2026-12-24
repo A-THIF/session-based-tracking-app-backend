@@ -10,9 +10,13 @@ import {
   isHost,
   sanitizeLogField,
   verifyAblySignature,
+  webhookSigningConfigIssues,
+  webhookReplayKey,
+  createWebhookReplayGuard,
   generateSessionToken,
   hashSessionToken,
   verifySessionToken,
+  canReclaimParticipantSlot,
   readSessionToken,
   extractPresenceEvents,
   decidePresenceAction,
@@ -143,9 +147,8 @@ export const createSession = async (req, res) => {
       role: 'host',
       error: err,
     });
-    res
-      .status(500)
-      .json({ error: 'Internal Server Error', details: err.message });
+    // F-10: log the cause (above) but never echo exception details to clients.
+    res.status(500).json({ error: 'Internal Server Error' });
   }
 };
 
@@ -201,16 +204,22 @@ export const joinSession = async (req, res, next) => {
       LIMIT 1
     `;
 
-    if (existing[0] && !verifySessionToken(token, existing[0].token_hash)) {
-      // `token_hash` is NULL only for rows written before credentials
-      // existed; those are migrated on first rejoin. A hashed row always
-      // requires proof, so no member can take another member's identity.
-      if (existing[0].token_hash) {
-        return res.status(403).json({
-          success: false,
-          message: 'This device has already joined this session',
-        });
-      }
+    if (
+      existing[0] &&
+      !canReclaimParticipantSlot({
+        providedToken: token,
+        storedHash: existing[0].token_hash,
+      })
+    ) {
+      // Every existing row requires its own credential. Legacy rows with
+      // `token_hash IS NULL` can never satisfy this check, so they fail
+      // closed rather than letting a caller claim an existing (possibly
+      // approved) participant slot by device id alone. The host can remove
+      // the legacy row (reject) and the device can then join fresh.
+      return res.status(403).json({
+        success: false,
+        message: 'This device has already joined this session',
+      });
     }
 
     const newToken = generateSessionToken();
@@ -1059,31 +1068,54 @@ export const getParticipantHistory = async (req, res) => {
   }
 };
 
-export const handleAblyPresenceWebhook = async (req, res) => {
+export const createAblyPresenceWebhookHandler = ({
+  env = process.env,
+  replayGuard = createWebhookReplayGuard(),
+  verifySignature = verifyAblySignature,
+} = {}) => async (req, res) => {
   logger.info('webhook.presence.received', {
     requestId: req.requestId,
     hasSignature: Boolean(req.get('X-Ably-Signature')),
     hasKeyName: Boolean(req.get('X-Ably-Key')),
   });
 
+  const webhookKey = env.ABLY_WEBHOOK_KEY;
+  const apiKey = env.ABLY_API_KEY;
+
   // Anyone can POST to this endpoint, and a forged "host left" event would
   // wipe a live session. Only accept requests signed by Ably.
-  const verification = verifyAblySignature({
+  const verification = verifySignature({
     rawBody: req.rawBody,
     signature: req.get('X-Ably-Signature'),
     keyName: req.get('X-Ably-Key'),
-    keys: [process.env.ABLY_WEBHOOK_KEY, process.env.ABLY_API_KEY],
+    keys: [webhookKey, apiKey],
   });
 
   if (!verification.ok) {
+    const configIssues = webhookSigningConfigIssues({ webhookKey, apiKey });
     logger.warn('webhook.presence.rejected', {
       requestId: req.requestId,
       httpStatus: 401,
       reason: verification.reason,
+      // Actionable diagnostics for misconfiguration (never key material).
+      ...(configIssues.length > 0 ? { configIssues } : {}),
     });
     return res
       .status(401)
       .json({ success: false, error: 'Invalid webhook signature' });
+  }
+
+  // Ably retries deliveries; the same signed request must not be applied
+  // twice. Duplicates are acknowledged so Ably stops retrying.
+  const replayKey = webhookReplayKey({
+    keyName: req.get('X-Ably-Key'),
+    signature: req.get('X-Ably-Signature'),
+  });
+  if (!replayGuard.begin(replayKey)) {
+    logger.info('webhook.presence.duplicate', {
+      requestId: req.requestId,
+    });
+    return res.status(200).json({ success: true, duplicate: true });
   }
 
   const events = extractPresenceEvents(req.body);
@@ -1250,9 +1282,12 @@ export const handleAblyPresenceWebhook = async (req, res) => {
     }
 
     setLogContext(req, { processedCount, ignoredCount });
+    replayGuard.commit(replayKey);
     res.status(200).json({ success: true });
   } catch (err) {
     // 5xx makes Ably retry, which matters for durable participant updates.
+    // Release the replay slot so the retry is actually processed.
+    replayGuard.release(replayKey);
     logger.error('webhook.presence.failed', {
       requestId: req.requestId,
       processedCount,
@@ -1262,3 +1297,5 @@ export const handleAblyPresenceWebhook = async (req, res) => {
     res.status(500).json({ success: false, error: 'Webhook processing failed' });
   }
 };
+
+export const handleAblyPresenceWebhook = createAblyPresenceWebhookHandler();

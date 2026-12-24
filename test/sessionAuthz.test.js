@@ -172,13 +172,14 @@ test('session tokens are high entropy and verified against a stored hash', () =>
   assert.equal(hashSessionToken(token), hash);
 });
 
-test('a session credential is read from header, query or body', () => {
+test('a session credential is read from header or body, never the query string', () => {
   const header = { get: (name) => (name === 'x-session-token' ? ' abc ' : undefined) };
   assert.equal(readSessionToken({ get: header.get }), 'abc');
 
+  // F-12: query-string credentials are rejected so tokens cannot leak via URLs.
   assert.equal(
     readSessionToken({ get: () => undefined, query: { token: ' from-query ' } }),
-    'from-query',
+    '',
   );
   assert.equal(
     readSessionToken({ get: () => undefined, query: {}, body: { token: 'body' } }),

@@ -27,18 +27,31 @@ export const pickRequestedStyle = (query = {}, config = readStyleConfig()) => {
 const GEOAPIFY_URL_RE = /^https:\/\/([a-z0-9.-]+\.geoapify\.com)(\/[^\s]*)$/i;
 const ALLOWED_HOST = /(^|\.)geoapify\.com$/i;
 
+// F-09: the proxy exists to serve map assets (vector tiles, sprites, glyphs
+// and style-scoped font files) — not arbitrary Geoapify v1 APIs such as
+// geocoding, places or routing, which would burn the server's quota on behalf
+// of anonymous callers.
+const ALLOWED_ASSET_PATH = /^\/v1\/(?:tiles|sprites|glyphs|styles)\//i;
+
 // requestedStyle -> style name that Geoapify actually served. Keyed, so a
 // light request can never change what a dark request resolves to.
 const resolvedStyles = new Map();
 
+// Host header values are attacker-controlled. Only accept a plain hostname
+// (or hostname:port); otherwise fall back to localhost so proxied URLs never
+// embed injected content.
+const SAFE_HOST_RE =
+  /^(?:localhost|127\.0\.0\.1|(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)(?::\d{1,5})?$/i;
+
 /** Public origin of this backend, used to build tile proxy URLs. */
-const publicBaseUrl = (req) => {
+export const publicBaseUrl = (req) => {
   const configured = (process.env.PUBLIC_BACKEND_URL || '').trim();
   if (configured) return configured.replace(/\/+$/, '');
-  const host = req.get('host') || '';
+  const host = typeof req?.get === 'function' ? (req.get('host') || '').trim() : '';
+  if (!SAFE_HOST_RE.test(host)) return 'http://localhost';
   const isLocal = /^(localhost|127\.0\.0\.1)(:\d+)?$/i.test(host);
   const proto = req.protocol === 'http' && !isLocal ? 'https' : req.protocol;
-  return `${proto}://${host}`;
+  return `${proto || 'http'}://${host}`;
 };
 
 /**
@@ -77,102 +90,226 @@ export const rewriteStyleUrls = (value, base) => {
   return value;
 };
 
-const fetchStyleJson = async (style) => {
+const fetchStyleJson = async (style, apiKey) => {
   const { data } = await axios.get(`${STYLE_BASE}/${style}/style.json`, {
-    params: { apiKey: GEOAPIFY_KEY },
+    params: { apiKey },
     timeout: 15000,
   });
   return data;
 };
 
-/** GET /map/style — Geoapify style JSON with every asset URL proxied. */
-export const getMapStyle = async (req, res) => {
-  if (!GEOAPIFY_KEY) {
-    return res
-      .status(503)
-      .json({ success: false, message: 'Map tiles are not configured' });
-  }
-
-  const requested = pickRequestedStyle(req.query);
-  const cached = resolvedStyles.get(requested);
-  // Candidate chain: the requested style, then the fallback style, deduped.
-  const candidates = [];
-  for (const name of [cached, requested, FALLBACK_STYLE]) {
-    if (name && !candidates.includes(name)) candidates.push(name);
-  }
-
-  let styleJson;
-  let resolved = null;
-  let lastError = null;
-  for (const name of candidates) {
-    try {
-      styleJson = await fetchStyleJson(name);
-      resolved = name;
-      break;
-    } catch (err) {
-      lastError = err;
+/**
+ * GET /map/style — Geoapify style JSON with every asset URL proxied.
+ *
+ * Factory keeps the upstream fetch and cache injectable for tests. Successful
+ * styles are cached briefly so repeated anonymous requests do not each spend a
+ * Geoapify call.
+ */
+export const createMapStyleHandler = ({
+  apiKey = GEOAPIFY_KEY,
+  fetchStyle = fetchStyleJson,
+  cache = new Map(),
+  maxCacheEntries = 16,
+  cacheTtlMs = 5 * 60 * 1000,
+  now = () => Date.now(),
+  baseUrl = publicBaseUrl,
+} = {}) =>
+  async (req, res) => {
+    if (!apiKey) {
+      return res
+        .status(503)
+        .json({ success: false, message: 'Map tiles are not configured' });
     }
-  }
-  if (!styleJson) {
-    console.error('Geoapify style fetch failed:', lastError?.message);
-    return res
-      .status(502)
-      .json({ success: false, message: 'Unable to load map style' });
-  }
-  resolvedStyles.set(requested, resolved);
 
-  const base = `${publicBaseUrl(req)}/map`;
-  // Responses vary by theme/style and the asset URLs embed the request host.
-  res.set('Cache-Control', 'public, max-age=300');
-  res.set('Vary', 'Accept-Encoding');
-  return res.json(rewriteStyleUrls(styleJson, base));
-};
+    const requested = pickRequestedStyle(req.query);
+    const cachedName = resolvedStyles.get(requested);
+    // Candidate chain: the cached resolution, the requested style, then the
+    // fallback style, deduped.
+    const candidates = [];
+    for (const name of [cachedName, requested, FALLBACK_STYLE]) {
+      if (name && !candidates.includes(name)) candidates.push(name);
+    }
 
-const isAllowedTarget = (raw) => {
+    let styleJson = null;
+    let resolved = null;
+    let lastError = null;
+    for (const name of candidates) {
+      const entry = cache.get(name);
+      if (entry && entry.expiresAt > now()) {
+        styleJson = entry.data;
+        resolved = name;
+        break;
+      }
+      if (entry) cache.delete(name);
+      try {
+        styleJson = await fetchStyle(name, apiKey);
+        resolved = name;
+        if (cache.size >= maxCacheEntries && !cache.has(name)) {
+          const oldest = cache.keys().next().value;
+          if (oldest !== undefined) cache.delete(oldest);
+        }
+        cache.set(name, { data: styleJson, expiresAt: now() + cacheTtlMs });
+        break;
+      } catch (err) {
+        lastError = err;
+      }
+    }
+    if (!styleJson) {
+      console.error(
+        'Geoapify style fetch failed:',
+        lastError?.response?.status || lastError?.code || 'unknown',
+      );
+      return res
+        .status(502)
+        .json({ success: false, message: 'Unable to load map style' });
+    }
+    resolvedStyles.set(requested, resolved);
+
+    const base = `${baseUrl(req)}/map`;
+    // Responses vary by theme/style and the asset URLs embed the request host.
+    res.set('Cache-Control', 'public, max-age=300');
+    res.set('Vary', 'Accept-Encoding');
+    return res.json(rewriteStyleUrls(styleJson, base));
+  };
+
+export const getMapStyle = createMapStyleHandler();
+
+/**
+ * URL allowlist for the tile proxy: HTTPS only, Geoapify-owned host, and a
+ * path under one of the map asset namespaces.
+ */
+export const isAllowedTarget = (raw) => {
   try {
     const url = new URL(raw);
     if (url.protocol !== 'https:') return false;
     if (!ALLOWED_HOST.test(url.hostname)) return false;
-    return url.pathname.startsWith('/v1/');
+    return ALLOWED_ASSET_PATH.test(url.pathname);
   } catch {
     return false;
   }
 };
 
-/** GET /map/proxy?url=… — forwards a Geoapify tile/glyph/sprite with the key attached. */
-export const proxyMapAsset = async (req, res) => {
-  if (!GEOAPIFY_KEY) {
-    return res
-      .status(503)
-      .json({ success: false, message: 'Map tiles are not configured' });
-  }
+/** Bounded in-memory cache for successful proxied map assets. */
+export const createAssetCache = ({
+  maxEntries = 256,
+  maxBytes = 8 * 1024 * 1024,
+} = {}) => {
+  const entries = new Map();
+  let bytes = 0;
 
-  const target = req.query.url;
-  if (typeof target !== 'string' || !isAllowedTarget(target)) {
-    return res
-      .status(400)
-      .json({ success: false, message: 'Invalid map tile request' });
-  }
+  const remove = (key) => {
+    const existing = entries.get(key);
+    if (!existing) return;
+    bytes -= existing.data.length;
+    entries.delete(key);
+  };
 
-  try {
-    const url = new URL(target);
-    url.searchParams.set('apiKey', GEOAPIFY_KEY);
+  return {
+    get(key) {
+      const entry = entries.get(key);
+      if (!entry) return null;
+      // Refresh recency.
+      entries.delete(key);
+      entries.set(key, entry);
+      return entry;
+    },
+    set(key, entry) {
+      if (!entry?.data) return;
+      const size = entry.data.length;
+      if (size > maxBytes) return;
+      remove(key);
+      while (entries.size >= maxEntries || bytes + size > maxBytes) {
+        const oldest = entries.keys().next().value;
+        if (oldest === undefined) break;
+        remove(oldest);
+      }
+      entries.set(key, entry);
+      bytes += size;
+    },
+    size() {
+      return entries.size;
+    },
+    bytes() {
+      return bytes;
+    },
+  };
+};
 
-    const upstream = await axios.get(url.toString(), {
-      responseType: 'arraybuffer',
-      timeout: 15000,
-      validateStatus: () => true,
-    });
+const defaultAssetCache = createAssetCache();
 
-    if (upstream.status !== 200) {
-      return res.status(upstream.status === 404 ? 404 : 502).end();
+const assetCacheKey = (url) => {
+  const params = [...url.searchParams.entries()]
+    .filter(([key]) => key.toLowerCase() !== 'apikey')
+    .sort(([a], [b]) => a.localeCompare(b));
+  return `${url.origin}${url.pathname}?${new URLSearchParams(params).toString()}`;
+};
+
+const defaultFetchAsset = async (url) => {
+  const upstream = await axios.get(url.toString(), {
+    responseType: 'arraybuffer',
+    timeout: 15000,
+    validateStatus: () => true,
+  });
+  return {
+    status: upstream.status,
+    contentType: upstream.headers?.['content-type'] || 'application/octet-stream',
+    data: Buffer.from(upstream.data),
+  };
+};
+
+/**
+ * GET /map/proxy?url=… — forwards a Geoapify tile/glyph/sprite with the key
+ * attached. Successful assets are cached in memory so repeated tile requests
+ * do not consume an upstream Geoapify call each time.
+ */
+export const createMapProxyHandler = ({
+  apiKey = GEOAPIFY_KEY,
+  fetchAsset = defaultFetchAsset,
+  cache = defaultAssetCache,
+  isTargetAllowed = isAllowedTarget,
+} = {}) =>
+  async (req, res) => {
+    if (!apiKey) {
+      return res
+        .status(503)
+        .json({ success: false, message: 'Map tiles are not configured' });
     }
 
-    res.set('Content-Type', upstream.headers['content-type'] || 'application/octet-stream');
-    res.set('Cache-Control', 'public, max-age=86400');
-    return res.send(Buffer.from(upstream.data));
-  } catch (err) {
-    console.error('Map tile proxy failed:', err.message);
-    return res.status(502).end();
-  }
-};
+    const target = req.query.url;
+    if (typeof target !== 'string' || !isTargetAllowed(target)) {
+      return res
+        .status(400)
+        .json({ success: false, message: 'Invalid map tile request' });
+    }
+
+    try {
+      const url = new URL(target);
+      const cacheKey = assetCacheKey(url);
+      const cached = cache.get(cacheKey);
+      if (cached) {
+        res.set('Content-Type', cached.contentType);
+        res.set('Cache-Control', 'public, max-age=86400');
+        return res.send(cached.data);
+      }
+
+      url.searchParams.set('apiKey', apiKey);
+      const upstream = await fetchAsset(url);
+
+      if (upstream.status !== 200) {
+        return res.status(upstream.status === 404 ? 404 : 502).end();
+      }
+
+      const contentType = upstream.contentType || 'application/octet-stream';
+      const data = Buffer.from(upstream.data);
+      cache.set(cacheKey, { contentType, data });
+      res.set('Content-Type', contentType);
+      res.set('Cache-Control', 'public, max-age=86400');
+      return res.send(data);
+    } catch {
+      // Never log the upstream URL: it contains the server API key.
+      console.error('Map tile proxy failed');
+      return res.status(502).end();
+    }
+  };
+
+export const proxyMapAsset = createMapProxyHandler();

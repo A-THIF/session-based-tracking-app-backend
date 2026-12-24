@@ -122,6 +122,13 @@ await sql`
       ADD COLUMN IF NOT EXISTS started_at TIMESTAMPTZ;
     `;
 
+    // TRC-03: identity ownership credential hash for POST /user/identity.
+    // Nullable and additive; legacy rows fail closed until re-registered.
+    await sql`
+      ALTER TABLE users
+      ADD COLUMN IF NOT EXISTS identity_token_hash TEXT;
+    `;
+
     await sql`
       ALTER TABLE participants
       ADD COLUMN IF NOT EXISTS name VARCHAR(100);

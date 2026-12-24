@@ -24,15 +24,41 @@ test('pending and disconnected guests get subscribe/presence only', () => {
   );
 });
 
-test('host and approved guests get full Ably capabilities', () => {
+test('host and approved guests get lifecycle read/presence capabilities only', () => {
+  // TRC-01: lifecycle events are backend-published only, so no member —
+  // host included — may hold publish on the lifecycle channel.
   assert.deepEqual(
     ablyCapabilitiesForMember({ isHost: true, status: 'host' }),
-    ['subscribe', 'presence', 'publish', 'history'],
+    ['subscribe', 'presence', 'history'],
   );
   assert.deepEqual(
     ablyCapabilitiesForMember({ isHost: false, status: 'approved' }),
-    ['subscribe', 'presence', 'publish', 'history'],
+    ['subscribe', 'presence', 'history'],
   );
+});
+
+test('no member can publish lifecycle events on session_<code>', () => {
+  const members = [
+    { isHost: true, status: 'host' },
+    { isHost: false, status: 'approved' },
+    { isHost: false, status: 'pending' },
+    { isHost: false, status: 'disconnected' },
+  ];
+  for (const member of members) {
+    const map = ablyCapabilityMapForMember({
+      sessionCode: 'AB12CD',
+      ...member,
+    });
+    assert.ok(map, `expected lifecycle access for ${member.status}`);
+    const lifecycle = map.session_AB12CD;
+    assert.ok(lifecycle.includes('subscribe'), 'guests keep receiving lifecycle');
+    assert.ok(lifecycle.includes('presence'), 'presence stays available');
+    assert.equal(
+      lifecycle.includes('publish'),
+      false,
+      `${member.status} must not publish lifecycle events`,
+    );
+  }
 });
 
 test('rejected, left, and unknown statuses are denied Ably tokens', () => {
@@ -114,10 +140,10 @@ test('approved guests and host can subscribe and publish on the location channel
     ]);
     assert.ok(map.session_AB12CD_location.includes('subscribe'));
     assert.ok(map.session_AB12CD_location.includes('publish'));
+    // Lifecycle channel is read/presence only (TRC-01).
     assert.deepEqual(map.session_AB12CD, [
       'subscribe',
       'presence',
-      'publish',
       'history',
     ]);
   }

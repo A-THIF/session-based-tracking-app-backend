@@ -11,12 +11,10 @@ import {
   ablyLifecycleChannelName,
   ablyLocationChannelName,
   buildAblyTokenResponse,
+  computeAblyTokenTtlMs,
 } from '../utils/sessionAuthz.js';
 import { resolveSessionIdentity } from '../services/sessionIdentity.js';
 import { logger, setLogContext } from '../utils/logger.js';
-
-// Ably tokens never outlive the session they are scoped to.
-const MAX_TOKEN_TTL_MS = 60 * 60 * 1000;
 
 export const generateToken = async (req, res) => {
   const sessionCode = normalizeSessionCode(req.query?.sessionCode);
@@ -190,8 +188,9 @@ export const generateToken = async (req, res) => {
     capabilityMap[ablyLocationChannelName(sessionCode)] ?? null;
   const locationAccess = locationCapabilities ? 'granted' : 'denied';
 
-  const remainingMs = new Date(session.expires_at).getTime() - Date.now();
-  const ttl = Math.max(1000, Math.min(MAX_TOKEN_TTL_MS, remainingMs));
+  // Short-lived tokens bound how long revoked access (rejected/left/ended)
+  // can keep publishing; see MAX_ABLY_TOKEN_TTL_MS in sessionAuthz.js.
+  const ttl = computeAblyTokenTtlMs(session.expires_at);
 
   try {
     const tokenDetails = await realtime.auth.requestToken({

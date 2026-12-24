@@ -1,5 +1,18 @@
 import { adjectives, nouns } from '../data/usernames.js';
 import { sql } from '../db/db.js';
+import {
+  generateSessionToken,
+  hashSessionToken,
+} from '../utils/sessionAuthz.js';
+import {
+  normalizeIdentityUuid,
+  isValidIdentityUuid,
+  normalizeUsername,
+  readIdentityToken,
+  canUpdateIdentity,
+  isUniqueViolation,
+} from '../utils/identitySecurity.js';
+import { logger } from '../utils/logger.js';
 
 export const getUsernameSuggestions = async (req, res) => {
   const count = 5; 
@@ -15,49 +28,117 @@ export const getUsernameSuggestions = async (req, res) => {
   res.json({ suggestions });
 };
 
+/**
+ * Registers a first-time identity or updates an existing one (TRC-03).
+ *
+ * A caller-supplied UUID is never proof of ownership: it is the public
+ * TRACE device id. First registration issues an identity token (stored only
+ * as a SHA-256 hash) and returns it once to the registering device. Every
+ * later update must present that token; a wrong/missing token or a legacy
+ * row without a stored hash is refused with a generic error.
+ */
 export const claimIdentity = async (req, res) => {
-  const { uuid, username } = req.body;
+  const uuid = normalizeIdentityUuid(req.body?.uuid);
+  const username = normalizeUsername(req.body?.username);
+  const providedToken = readIdentityToken(req);
 
-  // 1. Debug log to see what Flutter is actually sending
-  console.log(`Attempting claim: UUID=[${uuid}], User=[${username}]`);
-
-  if (!uuid || uuid === 'unknown' || !username) {
-    return res.status(400).json({ error: 'Valid UUID and username required' });
+  if (!isValidIdentityUuid(uuid) || username === null) {
+    return res
+      .status(400)
+      .json({ success: false, error: 'Valid UUID and username required' });
   }
 
   try {
+    const identityToken = generateSessionToken();
     const traceId = `TR-${Math.floor(Math.random() * 900 + 100)}-${
       Math.random().toString(36).substring(2, 5).toUpperCase()
     }`;
 
-    // 2. Add "RETURNING *" to see the full result
-    const result = await sql`
-      INSERT INTO users (id, username, trace_id, last_seen)
-      VALUES (${uuid}, ${username}, ${traceId}, NOW())
-      ON CONFLICT (id) 
-      DO UPDATE SET username = ${username}, last_seen = NOW()
+    // First-time registration only. DO NOTHING guarantees an existing row is
+    // never overwritten just because the caller knows its UUID.
+    const inserted = await sql`
+      INSERT INTO users (id, username, trace_id, last_seen, identity_token_hash)
+      VALUES (
+        ${uuid}, ${username}, ${traceId}, NOW(),
+        ${hashSessionToken(identityToken)}
+      )
+      ON CONFLICT (id) DO NOTHING
       RETURNING id, username, trace_id
     `;
 
-    console.log("✅ Identity Claimed:", result[0]);
-    res.json({ success: true, user: result[0] });
-  } catch (err) {
-    // 3. Log the ACTUAL error to Render console
-    console.error("❌ SQL ERROR in claimIdentity:", err.message);
-
-    if (err.message.includes('unique constraint')) {
-      return res.status(409).json({ error: 'Username taken' });
+    if (inserted.length > 0) {
+      return res.status(200).json({
+        success: true,
+        user: inserted[0],
+        identityToken,
+      });
     }
-    
-    // Send the actual error message back to Flutter temporarily to debug
-    res.status(500).json({ error: err.message }); 
+
+    // Existing identity: ownership must be proven by the identity token.
+    const existing = await sql`
+      SELECT identity_token_hash FROM users WHERE id = ${uuid} LIMIT 1
+    `;
+    if (
+      !existing[0] ||
+      !canUpdateIdentity({
+        providedToken,
+        storedHash: existing[0].identity_token_hash,
+      })
+    ) {
+      logger.warn('user.identity.denied', {
+        requestId: req.requestId,
+        httpStatus: 403,
+        reason: existing[0] ? 'invalid_identity_token' : 'user_not_found',
+      });
+      return res
+        .status(403)
+        .json({ success: false, error: 'Identity could not be verified' });
+    }
+
+    const updated = await sql`
+      UPDATE users
+      SET username = ${username}, last_seen = NOW()
+      WHERE id = ${uuid}
+      RETURNING id, username, trace_id
+    `;
+    if (updated.length === 0) {
+      return res
+        .status(403)
+        .json({ success: false, error: 'Identity could not be verified' });
+    }
+    // The token is not echoed back on updates: the caller already holds it,
+    // and credentials should not be repeated in response bodies.
+    return res.status(200).json({
+      success: true,
+      user: updated[0],
+    });
+  } catch (err) {
+    if (isUniqueViolation(err)) {
+      return res.status(409).json({ success: false, error: 'Username taken' });
+    }
+    // Generic production error: never leak database details to the client.
+    logger.error('user.identity.failed', {
+      requestId: req.requestId,
+      operation: 'user.claim_identity',
+      error: err,
+    });
+    return res
+      .status(500)
+      .json({ success: false, error: 'Could not update identity' });
   }
 };
 
 export const getProfile = async (req, res) => {
   const { uuid } = req.query;
   try {
-    const user = await sql`SELECT * FROM users WHERE id = ${uuid}`;
+    // Explicit column list: credentials such as identity_token_hash must
+    // never be returned by a profile read.
+    const user = await sql`
+      SELECT id, username, trace_id, profile_type, is_dark_theme,
+             created_at, last_seen
+      FROM users
+      WHERE id = ${uuid}
+    `;
     if (user.length === 0) return res.status(404).json({ error: "USER_NOT_FOUND" });
     res.json({ success: true, user: user[0] });
   } catch (err) {
