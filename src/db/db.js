@@ -1,5 +1,6 @@
 import { neon } from "@neondatabase/serverless";
 import { ensureParticipantStatusSchema } from "./participantStatusMigration.js";
+import { ensureUsernameUniqueLowerIndex } from "./usernameUniqueMigration.js";
 
 // DB connection
 export const sql = neon(process.env.DATABASE_URL);
@@ -151,6 +152,7 @@ await sql`
     // never rewrites an existing approved/pending status — see the module for
     // the reasoning (the old NOT NULL DEFAULT form backfilled every row).
     await ensureParticipantStatusSchema(sql);
+    await ensureUsernameUniqueLowerIndex(sql);
 
     console.log("🐘 Database ready");
   } catch (err) {

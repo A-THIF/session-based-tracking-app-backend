@@ -37,7 +37,7 @@ export const getUsernameSuggestions = async (req, res) => {
  * later update must present that token; a wrong/missing token or a legacy
  * row without a stored hash is refused with a generic error.
  */
-export const claimIdentity = async (req, res) => {
+export const claimIdentityWithSql = async (req, res, { sql: db } = { sql }) => {
   const uuid = normalizeIdentityUuid(req.body?.uuid);
   const username = normalizeUsername(req.body?.username);
   const providedToken = readIdentityToken(req);
@@ -56,7 +56,7 @@ export const claimIdentity = async (req, res) => {
 
     // First-time registration only. DO NOTHING guarantees an existing row is
     // never overwritten just because the caller knows its UUID.
-    const inserted = await sql`
+    const inserted = await db`
       INSERT INTO users (id, username, trace_id, last_seen, identity_token_hash)
       VALUES (
         ${uuid}, ${username}, ${traceId}, NOW(),
@@ -75,7 +75,7 @@ export const claimIdentity = async (req, res) => {
     }
 
     // Existing identity: ownership must be proven by the identity token.
-    const existing = await sql`
+    const existing = await db`
       SELECT identity_token_hash FROM users WHERE id = ${uuid} LIMIT 1
     `;
     if (
@@ -95,7 +95,7 @@ export const claimIdentity = async (req, res) => {
         .json({ success: false, error: 'Identity could not be verified' });
     }
 
-    const updated = await sql`
+    const updated = await db`
       UPDATE users
       SET username = ${username}, last_seen = NOW()
       WHERE id = ${uuid}
@@ -127,6 +127,94 @@ export const claimIdentity = async (req, res) => {
       .json({ success: false, error: 'Could not update identity' });
   }
 };
+
+export const claimIdentity = (req, res) => claimIdentityWithSql(req, res, { sql });
+
+/**
+ * Deletes an existing user identity (TRC-03 authenticated).
+ *
+ * Safe to retry: if the row is already gone, returns 200 `{ success: true,
+ * deleted: false }` so the client can finish clearing local credentials.
+ * A wrong/missing token for an existing row returns 403. Refuses deletion
+ * (409) while the user is hosting or participating in an active session.
+ */
+export const deleteIdentityWithSql = async (req, res, { sql: db } = { sql }) => {
+  const rawUuid = req.body?.uuid ?? req.get?.('x-device-id');
+  const uuid = normalizeIdentityUuid(rawUuid);
+  const providedToken = readIdentityToken(req);
+
+  if (!isValidIdentityUuid(uuid)) {
+    return res
+      .status(400)
+      .json({ success: false, error: 'Valid UUID required' });
+  }
+
+  try {
+    const existing = await db`
+      SELECT identity_token_hash FROM users WHERE id = ${uuid} LIMIT 1
+    `;
+
+    if (existing.length === 0) {
+      return res.status(200).json({ success: true, deleted: false });
+    }
+
+    if (
+      !canUpdateIdentity({
+        providedToken,
+        storedHash: existing[0].identity_token_hash,
+      })
+    ) {
+      logger.warn('user.identity.delete_denied', {
+        requestId: req.requestId,
+        httpStatus: 403,
+        reason: 'invalid_identity_token',
+      });
+      return res
+        .status(403)
+        .json({ success: false, error: 'Identity could not be verified' });
+    }
+
+    const activeHost = await db`
+      SELECT code FROM sessions
+      WHERE host_id = ${uuid}
+        AND is_active = TRUE
+        AND expires_at > NOW()
+      LIMIT 1
+    `;
+    const activeGuest = await db`
+      SELECT p.session_code
+      FROM participants p
+      INNER JOIN sessions s ON s.code = p.session_code
+      WHERE p.device_id = ${uuid}
+        AND p.status NOT IN ('left', 'rejected')
+        AND s.is_active = TRUE
+        AND s.expires_at > NOW()
+      LIMIT 1
+    `;
+
+    if (activeHost.length > 0 || activeGuest.length > 0) {
+      return res.status(409).json({
+        success: false,
+        error: 'End or leave your active session before resetting identity',
+      });
+    }
+
+    await db`DELETE FROM users WHERE id = ${uuid}`;
+    return res.status(200).json({ success: true, deleted: true });
+  } catch (err) {
+    logger.error('user.identity.delete_failed', {
+      requestId: req.requestId,
+      operation: 'user.delete_identity',
+      error: err,
+    });
+    return res
+      .status(500)
+      .json({ success: false, error: 'Could not delete identity' });
+  }
+};
+
+export const deleteIdentity = (req, res) =>
+  deleteIdentityWithSql(req, res, { sql });
 
 export const getProfile = async (req, res) => {
   const { uuid } = req.query;

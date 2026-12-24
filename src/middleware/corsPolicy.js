@@ -21,7 +21,7 @@ export const createCorsOptions = ({
     const normalized = String(origin).trim().replace(/\/+$/, '');
     return callback(null, allowedOrigins.includes(normalized));
   },
-  methods: ['GET', 'POST'],
+  methods: ['GET', 'POST', 'DELETE'],
   allowedHeaders: [
     'Content-Type',
     'x-session-token',
