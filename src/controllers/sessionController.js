@@ -1,5 +1,9 @@
 import crypto from 'crypto';
-import { sql } from '../db/db.js';
+import { sql, withTransaction } from '../db/db.js';
+import {
+  executeJoinTransaction,
+  MAX_SESSION_PARTICIPANTS,
+} from '../services/joinSessionTx.js';
 import {
   normalizeSessionCode,
   isValidSessionCode,
@@ -152,6 +156,8 @@ export const createSession = async (req, res) => {
   }
 };
 
+export { MAX_SESSION_PARTICIPANTS };
+
 export const joinSession = async (req, res, next) => {
   const sessionCode = normalizeSessionCode(req.body?.code);
   const deviceId = normalizeDeviceId(req.body?.deviceId);
@@ -170,108 +176,23 @@ export const joinSession = async (req, res, next) => {
   }
 
   try {
-    const session = await sql`
-      SELECT id, code, host_id, is_active, expires_at, started_at FROM sessions
-      WHERE code = ${sessionCode}
-      AND is_active = TRUE
-      AND expires_at > NOW()
-      LIMIT 1
-    `;
+    // Runs advisory lock + session row FOR UPDATE + count + insert/update in
+    // one PostgreSQL transaction so concurrent joins cannot exceed 5 people.
+    const tx = await withTransaction((client) =>
+      executeJoinTransaction(client, {
+        sessionCode,
+        deviceId,
+        displayName,
+        token,
+        maxParticipants: MAX_SESSION_PARTICIPANTS,
+      }),
+    );
 
-    if (session.length === 0) {
-      return res
-        .status(404)
-        .json({ success: false, message: 'Invalid session' });
+    if (!tx.ok) {
+      return res.status(tx.status).json(tx.body);
     }
 
-    // Joining with the host's device id would otherwise create a participant
-    // row for the host and let a guest obtain an Ably token for that
-    // `clientId` — enough to fake a host "leave" and purge the session.
-    if (isHost(session[0], deviceId)) {
-      return res.status(403).json({
-        success: false,
-        message: 'This device owns the session and cannot join as a guest',
-      });
-    }
-
-    // Membership row + this device's own credential. A device that is
-    // already a member must prove it holds the existing credential before
-    // it can rotate it: otherwise any member could rejoin under another
-    // member's device id and take their session over.
-    const existing = await sql`
-      SELECT token_hash, status FROM participants
-      WHERE session_code = ${sessionCode} AND device_id = ${deviceId}
-      LIMIT 1
-    `;
-
-    if (
-      existing[0] &&
-      !canReclaimParticipantSlot({
-        providedToken: token,
-        storedHash: existing[0].token_hash,
-      })
-    ) {
-      // Every existing row requires its own credential. Legacy rows with
-      // `token_hash IS NULL` can never satisfy this check, so they fail
-      // closed rather than letting a caller claim an existing (possibly
-      // approved) participant slot by device id alone. The host can remove
-      // the legacy row (reject) and the device can then join fresh.
-      return res.status(403).json({
-        success: false,
-        message: 'This device has already joined this session',
-      });
-    }
-
-    const newToken = generateSessionToken();
-    
-    // Handle reconnections properly - preserve status if reconnecting, reset only for first-time joins
-    // Declared here: the value is read below after the if/else.
-    let upserted;
-    if (existing[0]) {
-      // Reconnecting participant - preserve status if allowed. A guest who
-      // dropped while pending returns as pending; one who dropped while
-      // approved keeps approval.
-      const newStatus = existing[0].status === 'left'
-        ? 'pending'
-        : await resolveRejoinStatus(sessionCode, deviceId, existing[0].status);
-      
-      upserted = await sql`
-        INSERT INTO participants (
-          session_code, device_id, joined_at, token_hash, name, status
-        )
-        VALUES (
-          ${sessionCode}, ${deviceId}, NOW(), ${hashSessionToken(newToken)},
-          ${displayName || null}, ${newStatus}
-        )
-        ON CONFLICT (session_code, device_id)
-        DO UPDATE SET
-          token_hash = EXCLUDED.token_hash,
-          status = ${newStatus},
-          name = COALESCE(EXCLUDED.name, participants.name)
-        RETURNING name, status
-      `;
-    } else {
-      // First-time join
-      upserted = await sql`
-        INSERT INTO participants (
-          session_code, device_id, joined_at, token_hash, name, status
-        )
-        VALUES (
-          ${sessionCode}, ${deviceId}, NOW(), ${hashSessionToken(newToken)},
-          ${displayName || null}, 'pending'
-        )
-        ON CONFLICT (session_code, device_id)
-        DO UPDATE SET
-          token_hash = EXCLUDED.token_hash,
-          status = 'pending',
-          name = COALESCE(EXCLUDED.name, participants.name)
-        RETURNING name, status
-      `;
-    }
-
-    const participantName = upserted[0]?.name ?? displayName;
-    const effectiveStatus = upserted[0]?.status ?? 'pending';
-    const joinEvent = existing[0] ? 'rejoin' : 'join';
+    const { session, newToken, participantName, effectiveStatus, joinEvent } = tx;
     setLogContext(req, { sessionCode, role: 'guest', status: effectiveStatus });
 
     const notified = await publishParticipantStatus(sessionCode, {
@@ -286,7 +207,7 @@ export const joinSession = async (req, res, next) => {
       role: 'guest',
       status: effectiveStatus,
       joinType: joinEvent,
-      sessionStarted: Boolean(session[0].started_at),
+      sessionStarted: Boolean(session.started_at),
       notified,
     });
     if (!notified) {
@@ -301,10 +222,10 @@ export const joinSession = async (req, res, next) => {
 
     res.status(200).json({
       success: true,
-      session: { code: session[0].code, id: session[0].id },
+      session: { code: session.code, id: session.id },
       token: newToken,
       status: effectiveStatus,
-      sessionStarted: Boolean(session[0].started_at),
+      sessionStarted: Boolean(session.started_at),
       notified,
     });
   } catch (err) {

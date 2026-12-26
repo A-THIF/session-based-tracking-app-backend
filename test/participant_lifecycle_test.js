@@ -89,28 +89,26 @@ async function testParticipantLifecycle() {
     const leftDeviceId = 'guest-device-4';
     const leftToken = 'guest-token-4';
     
-    // Create and leave a participant
+    // Create and leave a participant (left rows have token_hash cleared)
     await sql`
       INSERT INTO participants (session_code, device_id, token_hash, name, status, joined_at)
-      VALUES (${sessionCode}, ${leftDeviceId}, ${hashSessionToken(leftToken)}, 'Test Guest 4', 'left', NOW())
+      VALUES (${sessionCode}, ${leftDeviceId}, NULL, 'Test Guest 4', 'left', NOW())
     `;
     
-    // Try to reconnect - should fail because token_hash is NULL
-    try {
-      await sql`
-        SELECT status FROM participants
-        WHERE session_code = ${sessionCode} AND device_id = ${leftDeviceId}
-      `;
-      // This should not reach here for a successful reconnect
-      assert.fail('LEFT participant should not be able to reconnect');
-    } catch (error) {
-      console.log('✓ LEFT participants cannot reconnect - token hash is NULL');
-    }
+    const { isValidParticipantStatus, canAccessSessionResources, canReconnect } =
+      await import('../src/utils/sessionAuthz.js');
+
+    const leftRows = await sql`
+      SELECT status, token_hash FROM participants
+      WHERE session_code = ${sessionCode} AND device_id = ${leftDeviceId}
+    `;
+    assert.strictEqual(leftRows[0].status, 'left');
+    assert.strictEqual(leftRows[0].token_hash, null);
+    assert.strictEqual(canReconnect(leftRows[0].status), false);
+    console.log('✓ LEFT participants cannot reconnect - status is left and token hash is NULL');
 
     // Test 5: Status-based authorization functions
     console.log('\nTest 5: Status-based authorization functions');
-    const { isValidParticipantStatus, canAccessSessionResources, canReconnect } = 
-      await import('../src/utils/sessionAuthz.js');
     
     assert.strictEqual(isValidParticipantStatus('approved'), true);
     assert.strictEqual(isValidParticipantStatus('pending'), false);

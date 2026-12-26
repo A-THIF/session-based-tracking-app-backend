@@ -1,9 +1,47 @@
-import { neon } from "@neondatabase/serverless";
+import ws from "ws";
+import { neon, neonConfig, Pool } from "@neondatabase/serverless";
 import { ensureParticipantStatusSchema } from "./participantStatusMigration.js";
 import { ensureUsernameUniqueLowerIndex } from "./usernameUniqueMigration.js";
 
-// DB connection
+neonConfig.webSocketConstructor = ws;
+
+// DB connection (HTTP query client for simple single-statement queries)
 export const sql = neon(process.env.DATABASE_URL);
+
+// Lazy WebSocket Pool for interactive transactions (BEGIN ... FOR UPDATE ... COMMIT)
+let _pool;
+const getPool = () => {
+  if (!_pool) {
+    if (!process.env.DATABASE_URL) {
+      throw new Error("DATABASE_URL is missing in .env");
+    }
+    _pool = new Pool({ connectionString: process.env.DATABASE_URL });
+  }
+  return _pool;
+};
+
+/**
+ * Runs [fn(client)] inside a single PostgreSQL interactive transaction.
+ * Commits on success and rolls back on any thrown error.
+ */
+export const withTransaction = async (fn) => {
+  const client = await getPool().connect();
+  try {
+    await client.query("BEGIN");
+    const result = await fn(client);
+    await client.query("COMMIT");
+    return result;
+  } catch (err) {
+    try {
+      await client.query("ROLLBACK");
+    } catch (_) {
+      // Preserve the original error if rollback also fails.
+    }
+    throw err;
+  } finally {
+    client.release();
+  }
+};
 
 export const initDb = async () => {
   try {
